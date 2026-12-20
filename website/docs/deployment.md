@@ -49,7 +49,9 @@ flowchart TB
 - **Orchestrator** — the FastAPI control plane (`ClusterIP` Service; Ingress optional).
 - **PostgreSQL** — bundled Bitnami subchart by default, or point at an external database
   via `database.*` overrides (and `postgresql.enabled=false`).
-- **Watcher** — the background reconcile loop.
+- **Watcher** — the background reconcile loop. It runs as its image's non-root user and passes
+  the `restricted` Pod Security Standard by default; see
+  [Watcher security context](/reference/remote_deployment#watcher-security-context).
 - **Observability (optional)** — Prometheus, Grafana, and Tempo, enabled with
   `--set {prometheus,grafana,tempo}.enabled=true`.
 
