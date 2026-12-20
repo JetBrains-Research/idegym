@@ -15,6 +15,7 @@ from kubernetes_asyncio.client import (
     V1Namespace,
     V1ObjectMeta,
     V1Pod,
+    V1PodSpec,
     V1Secret,
     V1ServiceAccount,
 )
@@ -87,12 +88,12 @@ def namespace_exists(namespace: str) -> bool:
     return _run_async(_with_clients(_op))
 
 
-def ensure_namespace_exists(namespace: str) -> bool:
+def ensure_namespace_exists(namespace: str, labels: dict[str, str] | None = None) -> bool:
     async def _op(core: CoreV1Api, _apps: AppsV1Api, _policy: PolicyV1Api) -> bool:
         try:
             await _await_api_result(
                 core.create_namespace(
-                    body=V1Namespace(metadata=V1ObjectMeta(name=namespace)),
+                    body=V1Namespace(metadata=V1ObjectMeta(name=namespace, labels=labels)),
                 ),
             )
             return True
@@ -261,6 +262,25 @@ def list_deployment_names(namespace: str, label_selector: str | None = None) -> 
         return [item.metadata.name for item in (response.items or []) if item.metadata and item.metadata.name]
 
     return _run_async(_with_clients(_op))
+
+
+def read_deployment_pod_spec(namespace: str, deployment_name: str) -> V1PodSpec:
+    """Return the pod template spec of a Deployment, as the chart rendered it."""
+
+    async def _op(_core: CoreV1Api, apps: AppsV1Api, _policy: PolicyV1Api) -> V1PodSpec:
+        deployment = await _await_api_result(apps.read_namespaced_deployment(name=deployment_name, namespace=namespace))
+        return deployment.spec.template.spec
+
+    return _run_async(_with_clients(_op))
+
+
+def create_pod_dry_run(namespace: str, pod: V1Pod) -> None:
+    """Submit a pod through admission without persisting it; raises ApiException if it is rejected."""
+
+    async def _op(core: CoreV1Api, _apps: AppsV1Api, _policy: PolicyV1Api) -> None:
+        await _await_api_result(core.create_namespaced_pod(namespace=namespace, body=pod, dry_run="All"))
+
+    _run_async(_with_clients(_op))
 
 
 def delete_deployment(namespace: str, deployment_name: str) -> None:
