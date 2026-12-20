@@ -291,6 +291,12 @@ Poll the status of an async operation.
 | Operation not found | `404 Not Found` | `detail: "Operation with ID {id} not found"` |
 | Internal error | `500 Internal Server Error` | JSON `detail` |
 
+Once operation retention has cleared a finished operation's `request` and `result`, the response
+still carries its status and timestamps, `request` and `result` are `null`, and `payloads_expired_at`
+(epoch milliseconds) is set. The Python client then raises `IdeGYMNotFoundError` with status `410`
+instead of parsing a result. After `request_max_age` the operation is deleted and this endpoint
+returns `404`. See [Watcher](/architecture/watcher#operation-retention).
+
 ### Build Images — `POST /api/build-push-images`
 
 Start Kaniko image build jobs from a YAML spec.
