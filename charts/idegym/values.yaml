@@ -72,7 +72,23 @@ watcher:
       prePing: true
     maxOverflow: ""
   resources: { }
-  securityContext: { }
+  # Pod-level security context. The defaults pin the image's own non-root user (watcher, UID/GID
+  # 1000) and, with containerSecurityContext below, satisfy the "restricted" Pod Security Standard.
+  # The image names its USER rather than numbering it, so runAsNonRoot needs runAsUser alongside it
+  # or the kubelet refuses to start the container. Helm merges these maps into your overrides; to
+  # drop a default (e.g. to let OpenShift assign the UID), set that key to null.
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  # Security context of the watcher container itself.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
   serviceAccount:
     create: true
     name: ""
