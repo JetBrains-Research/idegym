@@ -75,6 +75,22 @@ instead: it compares what the two releases declare and, when the target expects 
 revision, stops both database writers and downgrades the schema with the *currently deployed*
 image before handing over to Helm. See [Database Rollback](/reference/database_rollback).
 
+## Database connection timeouts
+
+Every pooled PostgreSQL connection sets three server-side timeouts and an `application_name`
+(`idegym-orchestrator`, or `idegym-watcher` for the watcher). A value of `0` disables a timeout.
+
+| Variable | Chart value | Default | Meaning |
+|----------|-------------|---------|---------|
+| `IDEGYM_SQLALCHEMY_LOCK_TIMEOUT_MS` | `sqlalchemy.lockTimeoutMs` | 10000 | Longest a statement waits for a lock |
+| `IDEGYM_SQLALCHEMY_STATEMENT_TIMEOUT_MS` | `sqlalchemy.statementTimeoutMs` | 30000 | Longest a statement may run |
+| `IDEGYM_SQLALCHEMY_IDLE_IN_TRANSACTION_TIMEOUT_MS` | `sqlalchemy.idleInTransactionTimeoutMs` | 60000 | Longest a session may sit idle inside a transaction before it is terminated |
+| `IDEGYM_SQLALCHEMY_APPLICATION_NAME` | | `idegym-orchestrator` | Name shown in `pg_stat_activity` |
+
+The watcher's values live under `watcher.sqlalchemy.*`. The chart sets the variables only when a
+value is non-empty, so leaving it empty keeps the default. The connection that holds the migration lock runs in autocommit, so the idle-in-transaction
+timeout cannot end it mid-migration.
+
 ## Sandboxing with gVisor
 
 Environment pods run untrusted code, so they're meant to run under the

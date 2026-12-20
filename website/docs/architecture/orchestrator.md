@@ -96,6 +96,17 @@ evaluation harness can recompute rewards offline and reproduce runs without re-e
 them. Concurrency-sensitive operations use real Postgres features — `FOR UPDATE SKIP
 LOCKED` and advisory locks — to coordinate the watcher and request handlers safely.
 
+Quota follows the same rule. Reserving and releasing a limit rule's capacity are each one
+conditional `UPDATE` (a reservation only succeeds `WHERE used + requested <= limit`), taken under
+a shared advisory lock that rule edits and recounts hold exclusively. A server's status change is
+likewise one `UPDATE` that applies only while the row is not terminal, so stop, finish and the watcher can
+race on one server without releasing its quota twice or reviving an ended row.
+
+Every pooled connection, in the orchestrator and the watcher, carries PostgreSQL timeouts: a
+lock timeout (10 s), a statement timeout (30 s) and an idle-in-transaction timeout (60 s). A
+stuck transaction therefore fails or is cut off instead of blocking others. See
+[deployment](/deployment#database-connection-timeouts) for the settings.
+
 ## Configuration
 
 Configuration is nested Pydantic models in `api/src/idegym/api/config.py`; `load_config()`

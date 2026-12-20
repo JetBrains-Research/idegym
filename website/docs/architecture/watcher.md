@@ -50,8 +50,87 @@ Under a Postgres **advisory lock** (so only one reconciler runs at a time), the 
 2. **Tears down and records.** On a crash it deletes the Deployment first, then marks the
    server `CRASHED` (or `DELETION_FAILED` if teardown fails), recording the reason in the
    server's `details` column. The next client `forward` sees *why* in the 410 GONE detail.
-3. **Cleans up the rest.** It reconciles the database against live cluster state — evicting
-   servers whose clients are gone and reclaiming orphaned resources — and frees quota.
+3. **Cleans up the rest.** It evicts servers whose clients are gone or that have been idle
+   past their timeout, and frees their quota. A server whose teardown fails is recorded as
+   `DELETION_FAILED`, which keeps holding quota until reconciliation settles it.
+4. **Reconciles sandboxes.** It compares the sandbox Deployments and Services in the cluster
+   with the `servers` table and repairs the differences (see [Orphan
+   reconciliation](#orphan-reconciliation)).
+5. **Recounts limit-rule usage.** It rebuilds every resource limit rule's usage counters from
+   the `servers` table, so a counter that drifted is corrected.
+
+Each reconcile step runs on its own: if one fails, it is logged and rolled back, and the tick
+carries on with the next step. The lock is held on one pinned database connection for the whole
+tick, so it survives the commits in between.
+
+## Orphan reconciliation
+
+Each sandbox is one Deployment plus one Service (and a PDB owned by the Deployment). The
+reconciler lists the Deployments and Services carrying the sandbox label in the watcher's own
+namespace and in every namespace that still holds a live or `DELETION_FAILED` server row, then
+repairs four kinds of disagreement:
+
+| Kind | Found when | Repair |
+|------|------------|--------|
+| `deployment` | A Deployment has no server row, or its row is terminal | Delete the Deployment (its Service and PDB follow through owner references). If the row was `DELETION_FAILED`, settle it as well |
+| `service` | A Service has no Deployment in its namespace | Delete the Service |
+| `server` | A live row has no Deployment | Mark the server `KILLED` with the reason `Deployment not found by the watcher` |
+| `deletion_failed` | A `DELETION_FAILED` row's Deployment is gone | Move it to `STOPPED` and release its quota |
+
+Rules that keep this safe:
+
+- **Grace.** A Deployment or Service must be older than `orphan_grace`, and a server row must have
+  kept its status that long, before the disagreement counts. This covers a sandbox being created
+  or stopped while the watcher looks.
+- **Unlisted namespaces are skipped.** If listing a namespace fails, nothing in it is repaired that
+  tick, so an API outage never makes live rows look orphaned. The failure is counted.
+- **Bounded batches.** At most `reconcile_batch_size` repairs run per tick, oldest disagreement
+  first. The rest wait for later ticks and show up in the `pending` metrics.
+- **No open transaction across a Kubernetes call**, and a failed repair is rolled back and retried
+  next tick without stopping the pass.
+- **Quota moves once.** Settling and killing use conditional updates, so a stop, a finish and the
+  watcher racing on one server release its quota exactly once.
+
+### Configuration
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `IDEGYM_WATCHER_ORPHAN_RECONCILE_ENABLED` | `true` | Sandbox reconciliation (step 4) |
+| `IDEGYM_WATCHER_ORPHAN_GRACE` | 2 minutes | Age a disagreement needs before it is repaired |
+| `IDEGYM_WATCHER_RECONCILE_BATCH_SIZE` | 100 | Most repairs one tick makes |
+| `IDEGYM_WATCHER_USAGE_RECONCILE_ENABLED` | `true` | Limit-rule usage recount (step 5) |
+
+### Metrics
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `idegym_watcher_reconcile_actions_count_total` | `kind` (`deployment`, `service`, `server`, `deletion_failed`), `outcome` (`deleted`, `killed`, `settled`, `failed`) | Repairs by kind and outcome |
+| `idegym_watcher_reconcile_failures_count_total` | `stage` (`list`, `delete`, `settle`, `kill`, `usage`) | Reconciliation steps that failed |
+| `idegym_watcher_reconcile_pending_count` | | Repairs the batch size left for later ticks |
+| `idegym_watcher_reconcile_oldest_pending_age_seconds` | | Age of the oldest repair left for a later tick |
+| `idegym_watcher_reconcile_last_success_seconds` | | Unix time of the last pass that finished without a failure |
+| `idegym_watcher_quota_corrections_count_total` | | Limit rules whose counters the recount changed |
+
+The chart ships no alert rules or dashboard; these are examples to adapt:
+
+```yaml
+- alert: SandboxReconcileFailing
+  expr: increase(idegym_watcher_reconcile_failures_count_total[30m]) > 0
+- alert: SandboxReconcileStalled
+  # cleanup_interval is ~60s; a pass that keeps failing stops updating this
+  expr: time() - idegym_watcher_reconcile_last_success_seconds > 900
+- alert: SandboxReconcileLagging
+  expr: idegym_watcher_reconcile_oldest_pending_age_seconds > 1800
+- alert: QuotaCounterDrift
+  expr: increase(idegym_watcher_quota_corrections_count_total[1h]) > 0
+```
+
+### Rolling back
+
+Reconciliation needs no schema migration. To turn it off without changing the image, set
+`IDEGYM_WATCHER_ORPHAN_RECONCILE_ENABLED=False` and
+`IDEGYM_WATCHER_USAGE_RECONCILE_ENABLED=False` on the watcher. Rolling the image back alone is
+also safe.
 
 ## Inactivity and the keepalive hold
 
