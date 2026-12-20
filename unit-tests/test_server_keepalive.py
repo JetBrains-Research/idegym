@@ -45,7 +45,7 @@ def cleanup_pass(mocker):
         mocker.patch.object(watcher_cleanup, "update_idegym_server_heartbeat", mocker.AsyncMock())
 
         await watcher_cleanup.cleanup_servers(
-            db=mocker.MagicMock(),
+            db=mocker.AsyncMock(),
             current_time=NOW,
             inactive_timeout=INACTIVE_TIMEOUT,
             finished_timeout=FINISHED_TIMEOUT,

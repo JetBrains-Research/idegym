@@ -11,6 +11,7 @@ import time
 from uuid import uuid4
 
 import pytest
+from idegym.api.exceptions import ResourceDeletionFailedException
 from idegym.api.orchestrator.clients import AvailabilityStatus
 from idegym.api.orchestrator.operations import AsyncOperationStatus, AsyncOperationType
 from idegym.api.status import Status
@@ -22,6 +23,7 @@ from idegym.watcher.cleanup import (
     cleanup_clients,
     cleanup_requests,
     cleanup_servers,
+    perform_cleanup_operations,
 )
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -37,9 +39,6 @@ def mock_k8s(mocker):
     return {
         "clean_up_server": mocker.patch(
             "idegym.watcher.cleanup.clean_up_server", new=mocker.AsyncMock(return_value=None)
-        ),
-        "are_any_pods_alive": mocker.patch(
-            "idegym.watcher.cleanup.are_any_pods_alive", new=mocker.AsyncMock(return_value=False)
         ),
         # Reached via get_build_status' kaniko branch, so patched where that branch resolves it.
         "get_job_status": mocker.patch(
@@ -98,6 +97,91 @@ async def test_cleanup_servers_marks_inactive_server_killed(db: AsyncSession, mo
     reloaded = await _reload(db, IdeGYMServer, server_id)
     assert reloaded.availability == AvailabilityStatus.KILLED
     mock_k8s["clean_up_server"].assert_awaited_once()
+
+
+async def _make_stale_server(db: AsyncSession, client: Client, now: int) -> IdeGYMServer:
+    server = IdeGYMServer(
+        client_id=client.id,
+        client_name=client.name,
+        server_name="srv",
+        generated_name=f"srv-{uuid4().hex[:8]}",
+        namespace="idegym",
+        last_heartbeat_time=now - 30 * 60 * 1000,
+        availability=AvailabilityStatus.ALIVE,
+    )
+    db.add(server)
+    await db.commit()
+    return server
+
+
+async def test_cleanup_servers_records_a_failed_deletion_and_goes_on(db: AsyncSession, mock_k8s):
+    now = int(time.time() * 1000)
+    client = await _make_client(db, last_heartbeat_time=now)
+    first = await _make_stale_server(db, client, now)
+    second = await _make_stale_server(db, client, now)
+    first_id, second_id = first.id, second.id
+    mock_k8s["clean_up_server"].side_effect = [ResourceDeletionFailedException("boom"), None]
+
+    await cleanup_servers(
+        db,
+        current_time=now,
+        inactive_timeout=Duration(minutes=10),
+        finished_timeout=Duration(minutes=5),
+    )
+
+    statuses = {
+        (await _reload(db, IdeGYMServer, first_id)).availability,
+        (await _reload(db, IdeGYMServer, second_id)).availability,
+    }
+    assert statuses == {AvailabilityStatus.DELETION_FAILED, AvailabilityStatus.KILLED}
+
+
+async def test_perform_cleanup_operations_survives_a_failing_reconciliation(db: AsyncSession, mock_k8s, mocker):
+    order = []
+    mocker.patch(
+        "idegym.watcher.cleanup.cleanup_servers",
+        new=mocker.AsyncMock(side_effect=lambda *a, **k: order.append("servers")),
+    )
+    mocker.patch(
+        "idegym.watcher.cleanup.reconcile_sandboxes",
+        new=mocker.AsyncMock(side_effect=lambda *a, **k: (order.append("sandboxes"), 1 / 0)),
+    )
+    mocker.patch(
+        "idegym.watcher.cleanup.reconcile_rule_usage",
+        new=mocker.AsyncMock(side_effect=lambda *a: order.append("usage")),
+    )
+    mocker.patch(
+        "idegym.watcher.cleanup.cleanup_requests", new=mocker.AsyncMock(side_effect=lambda *a: order.append("requests"))
+    )
+    mocker.patch(
+        "idegym.watcher.cleanup.check_orphaned_builds",
+        new=mocker.AsyncMock(side_effect=lambda *a: order.append("builds")),
+    )
+
+    await perform_cleanup_operations(
+        db, 0, Duration(minutes=10), Duration(minutes=5), Duration(minutes=5), crash_detection_enabled=False
+    )
+
+    assert order == ["servers", "sandboxes", "usage", "requests", "builds"]
+
+
+async def test_perform_cleanup_operations_skips_disabled_reconciliation(db: AsyncSession, mock_k8s, mocker):
+    sandboxes = mocker.patch("idegym.watcher.cleanup.reconcile_sandboxes", new=mocker.AsyncMock())
+    usage = mocker.patch("idegym.watcher.cleanup.reconcile_rule_usage", new=mocker.AsyncMock())
+
+    await perform_cleanup_operations(
+        db,
+        0,
+        Duration(minutes=10),
+        Duration(minutes=5),
+        Duration(minutes=5),
+        crash_detection_enabled=False,
+        orphan_reconcile_enabled=False,
+        usage_reconcile_enabled=False,
+    )
+
+    sandboxes.assert_not_awaited()
+    usage.assert_not_awaited()
 
 
 async def test_cleanup_servers_leaves_a_server_held_by_keepalive(db: AsyncSession, mock_k8s):
