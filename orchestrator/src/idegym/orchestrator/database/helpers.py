@@ -8,7 +8,6 @@ from idegym.api.orchestrator.operations import AsyncOperationStatus, AsyncOperat
 from idegym.api.orchestrator.servers import AliveServerInfo, ErrorResponse, StartServerRequest
 from idegym.orchestrator.database.database import (
     check_resources_and_save_server,
-    create_client,
     extend_idegym_server_keepalive,
     find_matching_finished_server,
     find_snapshot_by_request_hash,
@@ -38,6 +37,7 @@ from idegym.orchestrator.database.database import (
     update_idegym_server_owner,
     update_snapshot_job,
 )
+from idegym.orchestrator.database.models import Client
 from idegym.utils.logging import get_logger
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -66,10 +66,16 @@ async def validate_client(db: AsyncSession, client_id: UUID):
 
 @with_db_session
 async def safely_register_new_client_in_db(db: AsyncSession, name: str, nodes_count: int, namespace: str):
-    # Table-level exclusive lock prevents two concurrent registrations for the same client name.
-    await db.execute(text("LOCK TABLE clients IN EXCLUSIVE MODE"))
+    # The exclusive lock, held until the commit below, keeps two registrations of one name with nodes
+    # from both reading the other as absent and both spinning nodes up. It queues every registration
+    # in the cluster, so it is taken only when there are nodes to decide about: with none,
+    # need_to_spin_up_nodes reads no other rows.
+    if nodes_count > 0:
+        await db.execute(text("LOCK TABLE clients IN EXCLUSIVE MODE"))
 
-    client = await create_client(db, name, nodes_count, namespace)
+    client = Client(name=name, nodes_count=nodes_count, namespace=namespace)
+    db.add(client)
+    await db.flush()
     spin_up_nodes = await need_to_spin_up_nodes(db=db, client_id=client.id)
     await db.commit()
     return client, spin_up_nodes
