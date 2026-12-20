@@ -90,5 +90,5 @@ script prints the `kubectl delete` command for the snapshot it took.
 If a run was killed before it could clean up, find what is left over with:
 
 ```bash
-kubectl get pods,podsnapshots -n idegym | grep pod-snapshot-example
+kubectl get pods,podsnapshots -n "${IDEGYM_NAMESPACE:-idegym}" | grep pod-snapshot-example
 ```

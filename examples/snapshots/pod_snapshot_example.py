@@ -2,7 +2,9 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
+#   "idegym-api==0.13.1",
 #   "idegym-client==0.13.1",
+#   "idegym-common-utils==0.13.1",
 #   "python-dotenv>=1.0.0",
 # ]
 # ///
