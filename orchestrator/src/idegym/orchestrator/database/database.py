@@ -75,9 +75,13 @@ def connect_db_engine(db_url: str, config: SQLAlchemyConfig) -> AsyncEngine:
     global SessionFactory
     db_engine: AsyncEngine = create_async_engine(
         url=db_url,
-        **config.model_dump(),
+        **config.engine_kwargs(),
     )
-    logger.info("Connected to database", url=db_engine.url.render_as_string(hide_password=True))
+    logger.info(
+        "Connected to database",
+        url=db_engine.url.render_as_string(hide_password=True),
+        application_name=config.application_name,
+    )
 
     AsyncPGInstrumentor().instrument()
     Psycopg2Instrumentor().instrument()

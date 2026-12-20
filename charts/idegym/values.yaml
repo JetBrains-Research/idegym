@@ -27,6 +27,11 @@ deployment:
       recycle: ""
       prePing: true
     maxOverflow: ""
+    # Per-connection PostgreSQL timeouts in milliseconds; empty keeps the application default
+    # (lock 10000, statement 30000, idle in transaction 60000), 0 disables the timeout.
+    lockTimeoutMs: ""
+    statementTimeoutMs: ""
+    idleInTransactionTimeoutMs: ""
   resources: { }
   securityContext: { }
   serviceAccount:
@@ -71,6 +76,11 @@ watcher:
       recycle: ""
       prePing: true
     maxOverflow: ""
+    # Per-connection PostgreSQL timeouts in milliseconds; empty keeps the application default
+    # (lock 10000, statement 30000, idle in transaction 60000), 0 disables the timeout.
+    lockTimeoutMs: ""
+    statementTimeoutMs: ""
+    idleInTransactionTimeoutMs: ""
   resources: { }
   securityContext: { }
   serviceAccount:

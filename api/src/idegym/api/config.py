@@ -195,6 +195,50 @@ class SQLAlchemyConfig(ConfigModel):
     pool_recycle: int = Field(ge=-1, default=1800, description="Connection recycling interval in seconds")
     pool_timeout: int = Field(gt=0, default=1200, description="Connection acquisition timeout in seconds")
     pool_pre_ping: bool = Field(default=True)
+    lock_timeout_ms: int = Field(
+        ge=0,
+        default=10000,
+        description="PostgreSQL lock_timeout: a statement waiting longer than this for a lock fails; 0 disables",
+    )
+    statement_timeout_ms: int = Field(
+        ge=0,
+        default=30000,
+        description="PostgreSQL statement_timeout: a statement running longer than this is cancelled; 0 disables",
+    )
+    idle_in_transaction_timeout_ms: int = Field(
+        ge=0,
+        default=60000,
+        description=(
+            "PostgreSQL idle_in_transaction_session_timeout: a session idle inside an open transaction longer "
+            "than this is terminated, releasing its locks; 0 disables"
+        ),
+    )
+    application_name: str = Field(
+        default="idegym-orchestrator",
+        description="PostgreSQL application_name, shown in pg_stat_activity for every pooled connection",
+    )
+
+    def engine_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for ``create_async_engine``.
+
+        The timeouts travel as asyncpg ``server_settings``, so every pooled connection carries them
+        from the moment it opens, whichever code path checks it out.
+        """
+        return {
+            "pool_size": self.pool_size,
+            "max_overflow": self.max_overflow,
+            "pool_recycle": self.pool_recycle,
+            "pool_timeout": self.pool_timeout,
+            "pool_pre_ping": self.pool_pre_ping,
+            "connect_args": {
+                "server_settings": {
+                    "lock_timeout": f"{self.lock_timeout_ms}ms",
+                    "statement_timeout": f"{self.statement_timeout_ms}ms",
+                    "idle_in_transaction_session_timeout": f"{self.idle_in_transaction_timeout_ms}ms",
+                    "application_name": self.application_name,
+                }
+            },
+        }
 
 
 class AsyncioConfig(ConfigModel):
