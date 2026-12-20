@@ -69,7 +69,7 @@ def _age_seconds(oldest: Optional[int], now: int) -> float:
     return 0 if oldest is None else max(now - oldest, 0) / 1000
 
 
-async def _record_oldest_age(metrics: OperationRetentionMetrics, now: int) -> None:
+async def _record_oldest_age(config: WatcherConfig, metrics: OperationRetentionMetrics, now: int) -> None:
     try:
         async with get_db_session() as db, db.begin():
             oldest_metadata, oldest_payload = await oldest_retained_finish_times(db)
@@ -77,7 +77,8 @@ async def _record_oldest_age(metrics: OperationRetentionMetrics, now: int) -> No
         logger.exception("Reading the oldest retained operation failed")
         return
     metrics.oldest_age.set(_age_seconds(oldest_metadata, now), {"kind": "metadata"})
-    metrics.oldest_age.set(_age_seconds(oldest_payload, now), {"kind": "payload"})
+    if config.operation_payload_expiration_enabled:
+        metrics.oldest_age.set(_age_seconds(oldest_payload, now), {"kind": "payload"})
 
 
 async def retain_operations_once(config: WatcherConfig, metrics: OperationRetentionMetrics, now: int) -> bool:
@@ -101,7 +102,7 @@ async def retain_operations_once(config: WatcherConfig, metrics: OperationRetent
     if config.operation_payload_expiration_enabled:
         full |= await _run_action(config, metrics, "payload", expire_batch) == batch_size
 
-    await _record_oldest_age(metrics, now)
+    await _record_oldest_age(config, metrics, now)
     return full
 
 

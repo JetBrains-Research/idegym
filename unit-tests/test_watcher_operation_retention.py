@@ -139,9 +139,8 @@ async def test_failed_age_read_is_logged_not_counted(config, metrics, reader, db
 
 async def test_failure_logs_carry_no_payload(config, metrics, db_calls):
     secret = token_hex(16)
-    row = {"request": {"token": secret}, "result": {"token": secret}}
-    db_calls["delete"].side_effect = RuntimeError("delete failed")
-    db_calls["expire"].return_value = len(row)
+    db_calls["delete"].side_effect = RuntimeError(f"delete failed for {secret}")
+    db_calls["expire"].return_value = 0
 
     with capture_logs() as records:
         await retain_operations_once(config, metrics, NOW)
@@ -162,3 +161,15 @@ async def test_loop_sleeps_pause_after_full_pass_else_interval(mocker, config, m
 
     expected = config.operation_retention_pause if pause_is_used else config.cleanup_interval
     sleep.assert_awaited_once_with(expected.total_seconds())
+
+
+async def test_loop_survives_a_failed_pass(mocker, config, metrics):
+    retain = mocker.patch.object(
+        operation_retention, "retain_operations_once", new=AsyncMock(side_effect=[RuntimeError("boom"), False])
+    )
+    mocker.patch.object(operation_retention.asyncio, "sleep", new=AsyncMock(side_effect=[None, asyncio.CancelledError]))
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_operation_retention(config, metrics)
+
+    assert retain.await_count == 2
