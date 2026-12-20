@@ -1,13 +1,15 @@
 """Unit tests for how the Kaniko backend turns an `ImageBuildSpec` into a Job.
 
 Covers the git build context repo-COPY (idea/pycharm) images use, the caller-supplied
-``context_uri`` competing for the same single ``--context`` slot, the up-front rejections, and the
-build-arg degradation Kaniko's lack of secret mounts forces on `secrets`.
+``context_uri`` competing for the same single ``--context`` slot, and the up-front rejections —
+`secrets` among them, which Kaniko cannot keep secret. What the Job manifest does with the
+credentials Kaniko still accepts is pinned in ``test_kaniko_build_secrets.py``.
 """
 
 from types import SimpleNamespace
 
 import pytest
+from idegym.api.exceptions import UnsupportedBuildSpecError
 from idegym.api.image_build import ImageBuildSpec
 from idegym.backend.utils.image_builder.kaniko import (
     KanikoImageBuilder,
@@ -118,14 +120,12 @@ async def test_kaniko_builder_keeps_default_context_for_plain_images(mocker):
 # --- a caller-supplied context_uri takes the single --context slot ---------------------
 
 
-async def _submit(mocker, spec, *, secret_manager_client=None):
+async def _submit(mocker, spec):
     build = mocker.patch(
         "idegym.backend.utils.image_builder.kaniko.build_and_push_image_with_kaniko",
         new=mocker.AsyncMock(return_value="kaniko-1"),
     )
-    handle = await KanikoImageBuilder(secret_manager_client=secret_manager_client).submit_build(
-        "reg/img:v", spec, namespace="idegym", service_version="1.2.3"
-    )
+    handle = await KanikoImageBuilder().submit_build("reg/img:v", spec, namespace="idegym", service_version="1.2.3")
     return build.await_args.kwargs, handle
 
 
@@ -221,43 +221,46 @@ async def test_submit_rejects_an_unbuildable_spec_before_creating_a_job(mocker):
     build.assert_not_awaited()
 
 
-# --- build args and secrets -----------------------------------------------------------
+# --- secrets ------------------------------------------------------------------------
 
 
-def _fake_secret_client(mocker, value: str = "s3cret"):
-    client = mocker.MagicMock()
-    client.access_secret_version = mocker.AsyncMock(
-        return_value=SimpleNamespace(payload=SimpleNamespace(data=value.encode()))
-    )
-    return client
-
-
-async def test_build_args_become_kaniko_build_arg_flags(mocker):
-    args = await _kaniko_args(mocker, build_args={"FLAVOUR": "slim"})
-    assert "--build-arg=FLAVOUR=slim" in args
-
-
-async def test_secrets_are_resolved_and_degraded_to_build_args(mocker):
+def test_validate_rejects_secrets_and_names_the_backend_that_can_mount_them():
     spec = ImageBuildSpec(dockerfile_content="FROM scratch", secrets={"gh_token": _SECRET_RESOURCE})
-    client = _fake_secret_client(mocker)
-    kwargs, handle = await _submit(mocker, spec, secret_manager_client=client)
-
-    client.access_secret_version.assert_awaited_once_with(name=_SECRET_RESOURCE)
-    assert kwargs["build_args"] == {"gh_token": "s3cret"}
-    # The exposure is recorded on the handle so it outlives the build's log output.
-    assert len(handle.warnings) == 1
-    assert "gh_token" in handle.warnings[0]
-    assert "image history" in handle.warnings[0]
+    with pytest.raises(UnsupportedBuildSpecError, match="cloudbuild_gke") as error:
+        validate_kaniko_spec(spec)
+    message = str(error.value)
+    assert "gh_token" in message
+    assert "IDEGYM_BUILD_BACKEND=cloudbuild_gke" in message
 
 
-async def test_a_secret_without_a_version_is_pinned_to_latest(mocker):
-    spec = ImageBuildSpec(dockerfile_content="FROM scratch", secrets={"tok": "projects/p/secrets/s"})
-    client = _fake_secret_client(mocker)
-    await _submit(mocker, spec, secret_manager_client=client)
-    client.access_secret_version.assert_awaited_once_with(name="projects/p/secrets/s/versions/latest")
+def test_the_secrets_refusal_wins_over_the_buildkit_one():
+    """A mount-style Dockerfile is what ``secrets`` implies; the secret is the root cause to report."""
+    spec = ImageBuildSpec(
+        dockerfile_content="FROM scratch\nRUN --mount=type=secret,id=gh_token cat /run/secrets/gh_token\n",
+        secrets={"gh_token": _SECRET_RESOURCE},
+    )
+    with pytest.raises(UnsupportedBuildSpecError, match="refuses 'secrets'"):
+        validate_kaniko_spec(spec)
 
 
-async def test_a_build_with_no_secrets_warns_about_nothing(mocker):
+async def test_submit_rejects_secrets_before_creating_a_job(mocker):
+    build = mocker.patch(
+        "idegym.backend.utils.image_builder.kaniko.build_and_push_image_with_kaniko",
+        new=mocker.AsyncMock(return_value="kaniko-1"),
+    )
+    spec = ImageBuildSpec(dockerfile_content="FROM scratch", secrets={"gh_token": _SECRET_RESOURCE})
+    with pytest.raises(UnsupportedBuildSpecError):
+        await KanikoImageBuilder().submit_build("reg/img:v", spec, namespace="idegym", service_version="1.2.3")
+    build.assert_not_awaited()
+
+
+def test_the_builder_validates_through_the_same_check():
+    spec = ImageBuildSpec(dockerfile_content="FROM scratch", secrets={"gh_token": _SECRET_RESOURCE})
+    with pytest.raises(UnsupportedBuildSpecError):
+        KanikoImageBuilder().validate_spec(spec)
+
+
+async def test_a_build_with_no_credentials_warns_about_nothing(mocker):
     _, handle = await _submit(mocker, ImageBuildSpec(dockerfile_content="FROM scratch"))
     assert handle.warnings == ()
 
