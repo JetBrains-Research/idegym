@@ -13,6 +13,8 @@ from idegym.orchestrator.main import configure_process
 from idegym.utils.logging import get_logger
 from idegym.watcher.cleanup import cleanup_inactive_pods
 from idegym.watcher.config import load_config
+from idegym.watcher.operation_retention import OperationRetentionMetrics, run_operation_retention
+from opentelemetry.metrics import get_meter
 from prometheus_client import REGISTRY
 from prometheus_client.openmetrics.exposition import CONTENT_TYPE_LATEST, generate_latest
 
@@ -37,13 +39,26 @@ async def lifespan(app: FastAPI):
     )
     logger.info("Started background task to cleanup inactive pods!")
 
+    tasks = [cleanup_task]
+    if config.watcher.operation_retention_enabled:
+        tasks.append(
+            create_task(
+                name="idegym-operation-retention",
+                coro=run_operation_retention(config.watcher, OperationRetentionMetrics(get_meter("idegym.watcher"))),
+            )
+        )
+        logger.info("Started background task to retain operation history!")
+    else:
+        logger.info("Operation retention is disabled")
+
     try:
         yield
     finally:
-        logger.info("Stopping watcher cleanup task...")
-        cleanup_task.cancel()
-        await gather(cleanup_task, return_exceptions=True)
-        logger.info("Watcher cleanup task stopped!")
+        logger.info("Stopping watcher background tasks...")
+        for task in tasks:
+            task.cancel()
+        await gather(*tasks, return_exceptions=True)
+        logger.info("Watcher background tasks stopped!")
 
 
 def create_app() -> FastAPI:
