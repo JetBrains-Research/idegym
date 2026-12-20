@@ -41,6 +41,9 @@ SessionFactory: Optional[AsyncSessionMaker[AsyncSession]] = None
 # exclusive while rules are created, edited, or deleted, or their counters rebuilt. The other
 # advisory locks in use are MIGRATION_LOCK_ID (42239) and the watcher's cleanup lock (16082).
 RULE_SET_LOCK_ID = 51307
+# Must exceed the combined 30min statement_timeout of migration 006's two CONCURRENTLY index builds,
+# or the timeout releases the migration lock while an uncancellable build keeps running.
+MIGRATION_TIMEOUT_SECONDS = 65 * 60.0
 
 # A server's CPU, RAM, and pod slot are counted against its limit rule from the moment it is saved
 # until it enters one of these states. FINISHED keeps its share, since a finished server stays
@@ -98,7 +101,7 @@ async def init_db(
 ):
     db_engine = connect_db_engine(db_url, config)
 
-    migration_manager = MigrationManager(engine=db_engine, db_url=db_url)
+    migration_manager = MigrationManager(engine=db_engine, db_url=db_url, timeout=MIGRATION_TIMEOUT_SECONDS)
     # A missing declared revision, or one that does not match this image, would leave a later
     # rollback without the right target, so refuse to start rather than migrate.
     migration_manager.verify_declared_revision(declared_schema_revision)
