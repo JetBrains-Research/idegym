@@ -7,7 +7,11 @@ from idegym.api.exceptions import UnsupportedBuildSpecError
 from idegym.api.image_build import BuildBackend, ImageBuildSpec, context_uri_scheme
 from idegym.api.status import Status
 from idegym.backend.utils.image_builder.base import BuildHandle, ImageBuilder
-from idegym.backend.utils.kubernetes_client import build_and_push_image_with_kaniko, get_job_status
+from idegym.backend.utils.kubernetes_client import (
+    build_and_push_image_with_kaniko,
+    get_job_status,
+    kaniko_credential_build_args,
+)
 from idegym.utils.dockerfile import buildkit_only_features
 from idegym.utils.logging import get_logger
 
@@ -104,11 +108,7 @@ def build_arg_credentials(spec: ImageBuildSpec) -> list[str]:
     (``IDEGYM_AUTH_TOKEN``) and plugin-declared ``secret_build_args`` that are set in the
     orchestrator's environment. Names only, never values, so the result is safe to log and persist.
     """
-    names: list[str] = []
-    if spec.request is not None and spec.request.auth.token is not None:
-        names.append("IDEGYM_AUTH_TOKEN")
-    names.extend(name for name in spec.secret_build_args if env.get(name))
-    return names
+    return list(kaniko_credential_build_args(spec.request, spec.secret_build_args))
 
 
 def build_arg_exposure_warning(names: list[str]) -> str:

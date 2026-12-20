@@ -1043,6 +1043,24 @@ async def restart_pods(
         raise
 
 
+def kaniko_credential_build_args(
+    request: Optional[DownloadRequest], secret_build_args: Optional[list[str]]
+) -> dict[str, str]:
+    """Return the credentials a Kaniko build passes as ``--build-arg``, by name.
+
+    The project download token (``IDEGYM_AUTH_TOKEN``) and each ``secret_build_args`` name that is
+    set in the orchestrator's environment. Only the names of the result are safe to log.
+    """
+    credentials: dict[str, str] = {}
+    if request is not None and request.auth.token is not None:
+        credentials["IDEGYM_AUTH_TOKEN"] = request.auth.token
+    for arg_name in secret_build_args or []:
+        arg_value = env.get(arg_name)
+        if arg_value:
+            credentials[arg_name] = arg_value
+    return credentials
+
+
 async def build_and_push_image_with_kaniko(
     tag: str,
     service_version: str,
@@ -1103,19 +1121,12 @@ async def build_and_push_image_with_kaniko(
         )
         if request.auth.type is not None:
             args.append(f"--build-arg=IDEGYM_AUTH_TYPE={request.auth.type}")
-        if request.auth.token is not None:
-            args.append(f"--build-arg=IDEGYM_AUTH_TOKEN={request.auth.token}")
 
-    # Forward build-time secrets (e.g. private-plugin tokens) from the orchestrator's
-    # environment as Kaniko build args. Only the names travel in the spec; values are
-    # resolved here so they never reach the ConfigMap-mounted Dockerfile or an image layer.
-    # Not added to the container env — Kaniko substitutes ARGs from --build-arg, so a second
-    # copy would only widen the plaintext footprint in the Job spec. A distinct loop
-    # variable avoids clobbering the ``name`` used below for the Job/ConfigMap/PDB names.
-    for arg_name in secret_build_args or []:
-        arg_value = env.get(arg_name)
-        if arg_value:
-            args.append(f"--build-arg={arg_name}={arg_value}")
+    # Credentials travel as build args only: not in the ConfigMap-mounted Dockerfile, not in an image
+    # layer, and not in the container env (Kaniko substitutes ARGs from --build-arg, so a second copy
+    # would only widen the plaintext footprint in the Job spec).
+    for arg_name, arg_value in kaniko_credential_build_args(request, secret_build_args).items():
+        args.append(f"--build-arg={arg_name}={arg_value}")
 
     if insecure_registry:
         args.append("--insecure")
