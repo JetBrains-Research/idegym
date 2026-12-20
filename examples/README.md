@@ -1,17 +1,19 @@
 # IdeGYM Examples
 
-Runnable examples showing how to integrate external environments with IdeGYM.
+Runnable examples showing how to integrate external environments with IdeGYM and how to use
+IdeGYM features end to end.
 
 `examples` is intentionally **not** part of the root uv workspace. The OpenEnv environment
 packages bring in `camel-ai` → `openenv-core[core]` → `openai>=2.7.2`, which conflicts with
 transitive dependencies of `idegym-backend-utils`. Keeping `examples` as a standalone project
 with its own lock file lets uv resolve these dependencies independently.
 
-## Available integrations
+## Available examples
 
-| Integration | Directory | Description |
+| Example | Directory | Description |
 |-------------|-----------|-------------|
 | OpenEnv | [`openenv/`](openenv/README.md) | Run any [OpenEnv](https://github.com/meta-pytorch/OpenEnv)-compatible environment as a Kubernetes pod with WebSocket forwarding. Includes echo_env (smoke-test) and TBench2 (terminal benchmark). |
+| Pod snapshots | [`snapshots/`](snapshots/README.md) | Snapshot a running server and restore a second server from it. GKE only; a standalone script pinned to the released client. |
 
 ---
 
@@ -37,7 +39,8 @@ uv sync
 
 ## Local cluster setup
 
-All examples require a running IdeGYM orchestrator. The fastest way to get one locally is with
+All examples require a running IdeGYM orchestrator. The pod snapshot example needs a GKE deployment
+(see [`snapshots/README.md`](snapshots/README.md)); for the others, the fastest way to get one locally is with
 Minikube and pre-built GHCR images. See the full
 [Local Deployment Guide](../website/docs/reference/local_deployment.md) for details and a locally-built
 alternative.
