@@ -21,6 +21,7 @@ from idegym.orchestrator.migration_manager import (
     MigrationManager,
 )
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 # Stands in for a database migrated by a newer image than the one running. Must never collide
@@ -37,6 +38,7 @@ TABLES_BY_REVISION = {
     "003": set(),
     "004": set(),
     "005": set(),
+    "006": set(),
 }
 
 # Columns revision 003 adds, and whose data its downgrade deliberately discards.
@@ -54,6 +56,13 @@ COLUMNS_ADDED_BY_004 = {
 COLUMNS_ADDED_BY_005 = {
     "servers": {"keepalive_until"},
 }
+
+# Same for 006, which marks operations whose payloads retention cleared.
+COLUMNS_ADDED_BY_006 = {
+    "async_operations": {"payloads_expired_at"},
+}
+
+RETENTION_INDEXES = ("ix_async_operations_terminal_finished", "ix_async_operations_payload_retention")
 
 
 @pytest.fixture
@@ -105,6 +114,21 @@ async def scalar(engine: AsyncEngine, statement: str) -> Any:
         return (await conn.execute(text(statement))).scalar()
 
 
+async def execute_outside_transaction(engine: AsyncEngine, statement: str) -> None:
+    async with engine.connect() as conn:
+        autocommit = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        await autocommit.execute(text(statement))
+
+
+async def retention_index_definitions(engine: AsyncEngine) -> dict[str, str]:
+    async with engine.connect() as conn:
+        rows = await conn.execute(
+            text("SELECT indexname, indexdef FROM pg_indexes WHERE indexname = ANY(:names)"),
+            {"names": list(RETENTION_INDEXES)},
+        )
+        return {name: definition for name, definition in rows}
+
+
 async def seed_revision_001(engine: AsyncEngine) -> None:
     await execute(
         engine,
@@ -117,6 +141,12 @@ async def seed_revision_001(engine: AsyncEngine) -> None:
         "INSERT INTO servers (client_id, client_name, server_name, generated_name, namespace, created_at,"
         " last_heartbeat_time, availability, image_tag, cpu, ram)"
         " VALUES (:client_id, 'round-trip', 'srv', 'srv-abc', 'idegym', 1, 1, 'AVAILABLE', 'tag', 1.0, 2.0)",
+        client_id=CLIENT_ID,
+    )
+    await execute(
+        engine,
+        "INSERT INTO async_operations (request_type, status, request, result, client_id, scheduled_at,"
+        " started_at, finished_at) VALUES ('START_SERVER', 'SUCCEEDED', '{}', '{}', :client_id, 1, 2, 3)",
         client_id=CLIENT_ID,
     )
 
@@ -162,12 +192,17 @@ async def seed_revision_005(engine: AsyncEngine) -> None:
     await execute(engine, "UPDATE servers SET keepalive_until = 1")
 
 
+async def seed_revision_006(engine: AsyncEngine) -> None:
+    await execute(engine, "UPDATE async_operations SET request = NULL, result = NULL, payloads_expired_at = 4")
+
+
 SEEDS = {
     "001": seed_revision_001,
     "002": seed_revision_002,
     "003": seed_revision_003,
     "004": seed_revision_004,
     "005": seed_revision_005,
+    "006": seed_revision_006,
 }
 
 
@@ -179,7 +214,7 @@ async def test_round_trip_through_every_revision(manager: MigrationManager):
     """
     engine = manager.engine
     chain = manager.revision_chain()
-    assert chain == ["001", "002", "003", "004", "005"], "update this test's per-revision expectations"
+    assert chain == ["001", "002", "003", "004", "005", "006"], "update this test's per-revision expectations"
 
     expected_tables: set[str] = set()
     for revision in chain:
@@ -191,7 +226,7 @@ async def test_round_trip_through_every_revision(manager: MigrationManager):
         assert expected_tables <= await table_names(engine)
         await SEEDS[revision](engine)
 
-    for added in (COLUMNS_ADDED_BY_003, COLUMNS_ADDED_BY_004, COLUMNS_ADDED_BY_005):
+    for added in (COLUMNS_ADDED_BY_003, COLUMNS_ADDED_BY_004, COLUMNS_ADDED_BY_005, COLUMNS_ADDED_BY_006):
         for table, columns in added.items():
             assert columns <= await column_names(engine, table)
 
@@ -212,32 +247,81 @@ async def test_round_trip_through_every_revision(manager: MigrationManager):
 
 
 async def test_downgrading_only_the_last_revision_preserves_rows(manager: MigrationManager):
-    """head -> 004, the one-release rollback: rows survive and only ``keepalive_until`` goes.
+    """head -> 005, the one-release rollback: rows survive, only the expiry marker and indexes go.
 
-    Upgrading again brings the column back empty, since the downgrade discards the holds.
+    Upgrading again brings the column back empty, since the downgrade discards the markers.
     """
     engine = manager.engine
     await manager.migrate_to("heads")
-    await seed_revision_001(engine)
-    await seed_revision_002(engine)
-    await seed_revision_003(engine)
-    await seed_revision_004(engine)
-    await seed_revision_005(engine)
+    for seed in SEEDS.values():
+        await seed(engine)
+    assert set(await retention_index_definitions(engine)) == set(RETENTION_INDEXES)
 
-    plan = await manager.migrate_to("004", allow_downgrade=True)
-    assert plan.revisions == ("005",)
-    assert await manager.get_current_revision() == "004"
-    for table, columns in COLUMNS_ADDED_BY_005.items():
+    plan = await manager.migrate_to("005", allow_downgrade=True)
+    assert plan.revisions == ("006",)
+    assert await manager.get_current_revision() == "005"
+    for table, columns in COLUMNS_ADDED_BY_006.items():
         assert not columns & await column_names(engine, table)
+    assert await retention_index_definitions(engine) == {}
+    assert await scalar(engine, "SELECT count(*) FROM async_operations") == 1
     assert await scalar(engine, "SELECT count(*) FROM servers") == 1
-    assert await scalar(engine, "SELECT count(*) FROM snapshots") == 1
-    assert await scalar(engine, "SELECT count(*) FROM job_statuses") == 1
-    assert await scalar(engine, "SELECT details FROM servers") == "crashed once"
+    assert await scalar(engine, "SELECT keepalive_until FROM servers") == 1
 
     await manager.migrate_to("heads")
-    assert await scalar(engine, "SELECT count(*) FROM servers") == 1
-    assert await scalar(engine, "SELECT generated_name FROM servers") == "srv-abc"
-    assert await scalar(engine, "SELECT keepalive_until FROM servers") is None
+    assert await scalar(engine, "SELECT count(*) FROM async_operations") == 1
+    assert await scalar(engine, "SELECT finished_at FROM async_operations") == 3
+    assert await scalar(engine, "SELECT payloads_expired_at FROM async_operations") is None
+
+
+async def test_retention_indexes_match_the_orm_models(manager: MigrationManager):
+    """006_up.sql and ``models.py`` build the same partial indexes.
+
+    The rest of the suite gets its indexes from the models, so a predicate that drifted in
+    the SQL would leave production without the index the retention queries were tested on.
+    """
+    engine = manager.engine
+    await manager.migrate_to("heads")
+    migrated = await retention_index_definitions(engine)
+    assert "WHERE" in migrated["ix_async_operations_terminal_finished"]
+    assert "payloads_expired_at IS NULL" in migrated["ix_async_operations_payload_retention"]
+
+    for index in RETENTION_INDEXES:
+        await execute(engine, f"DROP INDEX {index}")
+    async with engine.begin() as conn:
+        for index in Base.metadata.tables["async_operations"].indexes:
+            await conn.run_sync(index.create)
+
+    assert await retention_index_definitions(engine) == migrated
+
+
+async def test_an_invalid_leftover_index_stops_the_upgrade(manager: MigrationManager):
+    """A failed CONCURRENTLY build leaves an INVALID index that IF NOT EXISTS would keep.
+
+    The upgrade has to refuse it and stay on 005, and dropping the index as the error says
+    has to be enough for the next attempt to go through.
+    """
+    engine = manager.engine
+    await manager.migrate_to("005")
+    await seed_revision_001(engine)
+    await execute(engine, "INSERT INTO async_operations (request_type) VALUES ('START_SERVER')")
+    # Two rows share request_type, so the unique build fails and leaves the index INVALID.
+    with pytest.raises(DBAPIError):
+        await execute_outside_transaction(
+            engine,
+            "CREATE UNIQUE INDEX CONCURRENTLY ix_async_operations_terminal_finished ON async_operations (request_type)",
+        )
+
+    with pytest.raises(MigrationError, match="ix_async_operations_terminal_finished is missing or invalid"):
+        await manager.migrate_to("heads")
+    assert await manager.get_current_revision() == "005"
+    # The column was committed before the index build: the retry relies on IF NOT EXISTS.
+    assert COLUMNS_ADDED_BY_006["async_operations"] <= await column_names(engine, "async_operations")
+
+    await execute_outside_transaction(engine, "DROP INDEX CONCURRENTLY IF EXISTS ix_async_operations_terminal_finished")
+    await manager.migrate_to("heads")
+    assert await manager.get_current_revision() == "006"
+    assert set(await retention_index_definitions(engine)) == set(RETENTION_INDEXES)
+    assert await scalar(engine, "SELECT count(*) FROM async_operations") == 2
 
 
 async def test_downgrading_past_revision_003_preserves_rows(manager: MigrationManager):

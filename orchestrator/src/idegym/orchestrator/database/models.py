@@ -4,7 +4,7 @@ from uuid import uuid4
 from idegym.api.orchestrator.clients import AvailabilityStatus
 from idegym.api.orchestrator.operations import AsyncOperationStatus
 from idegym.api.status import Status
-from sqlalchemy import BigInteger, Boolean, Column, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Column, Float, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import DeclarativeBase
@@ -12,6 +12,20 @@ from sqlalchemy.orm import DeclarativeBase
 
 def current_time_millis():
     return int(time.time() * 1000)
+
+
+TERMINAL_OPERATION_STATUSES: tuple[AsyncOperationStatus, ...] = (
+    AsyncOperationStatus.SUCCEEDED,
+    AsyncOperationStatus.FAILED,
+    AsyncOperationStatus.CANCELLED,
+    AsyncOperationStatus.FINISHED_BY_WATCHER,
+)
+
+# Inlined into SQL rather than bound: under asyncpg's generic prepared plans the planner can
+# only match the partial indexes below against literal values. Migration 006 spells it out too.
+TERMINAL_OPERATION_PREDICATE = "status IN ({}) AND finished_at IS NOT NULL".format(
+    ", ".join(f"'{status}'" for status in TERMINAL_OPERATION_STATUSES)
+)
 
 
 class Base(AsyncAttrs, DeclarativeBase):
@@ -170,3 +184,19 @@ class AsyncOperation(Base):
     scheduled_at = Column(BigInteger, default=current_time_millis)
     started_at = Column(BigInteger, nullable=True)
     finished_at = Column(BigInteger, nullable=True)
+    payloads_expired_at = Column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        Index(
+            "ix_async_operations_terminal_finished",
+            "finished_at",
+            "id",
+            postgresql_where=text(TERMINAL_OPERATION_PREDICATE),
+        ),
+        Index(
+            "ix_async_operations_payload_retention",
+            "finished_at",
+            "id",
+            postgresql_where=text(f"{TERMINAL_OPERATION_PREDICATE} AND payloads_expired_at IS NULL"),
+        ),
+    )
