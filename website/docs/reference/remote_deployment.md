@@ -286,8 +286,8 @@ watcher:
         - ALL
 ```
 
-The watcher mounts no volumes and writes only to `/tmp` and its own home directory, so it needs
-neither `fsGroup` nor a writable volume.
+Running as the image's user (UID 1000), the watcher mounts no volumes and writes only to `/tmp`
+and its own home directory, so it needs neither `fsGroup` nor a writable volume.
 
 Helm merges your values into these maps key by key, so an override adds to the defaults rather
 than replacing them — `watcher.securityContext: {}` changes nothing. To drop a default, set that
@@ -300,6 +300,11 @@ watcher:
     runAsUser: null
     runAsGroup: null
 ```
+
+Running under an assigned UID is untested. The watcher starts through `uv run`, which needs a
+writable cache under `$HOME`, and an assigned UID with no passwd entry usually gets an unwritable
+`HOME`. Set `HOME` (or `UV_CACHE_DIR`) to a writable path such as `/tmp` through `watcher.extraEnv`
+if the pod fails to start.
 
 Keep `runAsUser` whenever you keep `runAsNonRoot` and the platform does not assign a UID itself: the
 image names its user instead of numbering it, so without a numeric `runAsUser` the kubelet cannot
