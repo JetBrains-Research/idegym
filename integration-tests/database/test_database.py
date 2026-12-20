@@ -64,6 +64,7 @@ from idegym.orchestrator.database.database import (
     update_resource_limit_rule,
 )
 from idegym.orchestrator.database.models import Client, IdeGYMServer, ResourceLimitRule
+from idegym.orchestrator.router import server as server_router
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -713,6 +714,47 @@ async def test_find_matching_finished_server(db: AsyncSession):
 
     # Server should have been marked REUSED
     assert result.server.availability == AvailabilityStatus.REUSED
+
+
+async def test_a_stop_in_progress_cannot_hand_its_server_to_another_client(db: AsyncSession, mocker):
+    client = await _make_client(db)
+    await _make_rule(db)
+    server = await _make_server(db, client)
+    operation_id = (await save_async_operation(db, AsyncOperationType.STOP_SERVER, client.id, server.id, None)).id
+    reuse_during_delete = []
+
+    @asynccontextmanager
+    async def test_session():
+        yield db
+
+    async def delete_while_client_finishes_and_another_reuses(name, namespace):
+        await update_idegym_server_heartbeat(db, server.id, AvailabilityStatus.FINISHED)
+        reuse_during_delete.append(
+            await find_matching_finished_server(
+                db,
+                client_name=client.name,
+                server_name=None,
+                image_tag=_IMAGE,
+                container_runtime=_RUNTIME,
+                run_as_root=False,
+                server_kind="idegym",
+            )
+        )
+
+    mocker.patch.object(helpers, "get_db_session", test_session)
+    mocker.patch.object(server_router, "clean_up_server", delete_while_client_finishes_and_another_reuses)
+
+    await server_router._task_stop_server(
+        server_id=server.id,
+        server_generated_name=server.generated_name,
+        namespace=_NAMESPACE,
+        async_operation_id=operation_id,
+    )
+
+    assert reuse_during_delete[0].server is None
+    stopped = await get_idegym_server(db, server.id)
+    await db.refresh(stopped)
+    assert stopped.availability == AvailabilityStatus.STOPPED
 
 
 async def test_find_matching_finished_server_no_match(db: AsyncSession):
