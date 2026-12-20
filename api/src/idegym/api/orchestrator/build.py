@@ -6,7 +6,9 @@ from yaml import safe_load as parse_yaml
 
 class BuildFromYamlRequest(BaseModel):
     namespace: str = Field(default="idegym", description="Kubernetes namespace for the image build jobs")
-    yaml_content: str = Field(description="YAML content containing image build job definitions")
+    # Hidden from repr, and so from error logs and responses: a project definition may carry its
+    # download token inline.
+    yaml_content: str = Field(description="YAML content containing image build job definitions", repr=False)
 
     @field_validator("yaml_content")
     def validate_yaml_content(cls, value: str) -> str:

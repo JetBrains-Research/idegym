@@ -3,10 +3,10 @@ from dataclasses import dataclass
 from os import environ as env
 from typing import Optional
 
+from idegym.api.exceptions import UnsupportedBuildSpecError
 from idegym.api.image_build import BuildBackend, ImageBuildSpec, context_uri_scheme
 from idegym.api.status import Status
 from idegym.backend.utils.image_builder.base import BuildHandle, ImageBuilder
-from idegym.backend.utils.image_builder.secrets import build_arg_exposure_warning, resolve_secret_values
 from idegym.backend.utils.kubernetes_client import build_and_push_image_with_kaniko, get_job_status
 from idegym.utils.dockerfile import buildkit_only_features
 from idegym.utils.logging import get_logger
@@ -49,11 +49,28 @@ def _kaniko_git_context(version: str) -> str:
 
 
 def validate_kaniko_spec(spec: ImageBuildSpec) -> None:
-    """Reject a spec Kaniko cannot build, before any Job is created."""
+    """Reject a spec Kaniko cannot build, before any Job is created.
+
+    ``secrets`` comes first: it is a request to keep a value out of the build's records, and Kaniko
+    has no way to honour it. Kaniko has no ``--mount=type=secret``, so the only way to hand it a value
+    is ``--build-arg``, which puts the value in the Job spec, where anyone who can read Jobs or Pods
+    in the build namespace sees it, and in the pushed image's history. Accepting the field with a
+    warning would let a build look secret-safe while publishing the secret, so it is refused.
+    """
+    if spec.secrets:
+        listed = ", ".join(sorted(spec.secrets))
+        raise UnsupportedBuildSpecError(
+            f"The kaniko backend cannot keep build secrets secret, so it refuses 'secrets' ({listed}). "
+            "Kaniko has no --mount=type=secret: a secret could only reach it as a --build-arg, which "
+            "records the value in the build Job spec and in the image history. Build this image on the "
+            "cloudbuild_gke backend (IDEGYM_BUILD_BACKEND=cloudbuild_gke), which mounts each secret with "
+            "BuildKit, or remove 'secrets' from the image definition."
+        )
+
     features = buildkit_only_features(spec.dockerfile_content)
     if features:
         listed = ", ".join(f"{feature.name} on line {feature.line.number}" for feature in features)
-        raise ValueError(
+        raise UnsupportedBuildSpecError(
             f"Kaniko cannot build this Dockerfile: it uses BuildKit-only syntax ({listed}). "
             "Kaniko's parser has no equivalent for these. Build it on the cloudbuild_gke backend, "
             "which runs BuildKit, or rewrite without them."
@@ -65,16 +82,46 @@ def validate_kaniko_spec(spec: ImageBuildSpec) -> None:
     scheme = context_uri_scheme(spec.context_uri)
     if scheme not in SUPPORTED_CONTEXT_SCHEMES:
         supported = ", ".join(f"{name}://" for name in sorted(SUPPORTED_CONTEXT_SCHEMES))
-        raise ValueError(f"Kaniko cannot fetch a '{scheme}://' build context. Supported schemes: {supported}.")
+        raise UnsupportedBuildSpecError(
+            f"Kaniko cannot fetch a '{scheme}://' build context. Supported schemes: {supported}."
+        )
 
     if spec.context_files:
         listed = ", ".join(sorted(spec.context_files))
-        raise ValueError(
+        raise UnsupportedBuildSpecError(
             "Kaniko accepts a single --context, and this image needs two sources: the supplied "
             f"'context_uri' ({spec.context_uri}) and plugin files that are resolved from a git "
             f"checkout of the idegym repo ({listed}). Build it on the cloudbuild_gke backend, which "
             "overlays both, or drop the plugins that require context files."
         )
+
+
+def build_arg_credentials(spec: ImageBuildSpec) -> list[str]:
+    """Return the names of the credentials a Kaniko build of ``spec`` passes as ``--build-arg``.
+
+    These are the two credentials Kaniko still accepts, because refusing them would leave private
+    projects and private IDE plugins unbuildable on the default backend: the project download token
+    (``IDEGYM_AUTH_TOKEN``) and plugin-declared ``secret_build_args`` that are set in the
+    orchestrator's environment. Names only, never values, so the result is safe to log and persist.
+    """
+    names: list[str] = []
+    if spec.request is not None and spec.request.auth.token is not None:
+        names.append("IDEGYM_AUTH_TOKEN")
+    names.extend(name for name in spec.secret_build_args if env.get(name))
+    return names
+
+
+def build_arg_exposure_warning(names: list[str]) -> str:
+    """Return the warning recorded on a Kaniko build that passed credentials as build args."""
+    listed = ", ".join(names)
+    return (
+        f"Credentials [{listed}] were passed to Kaniko as --build-arg: Kaniko has no "
+        "--mount=type=secret mechanism. Their values are readable by anyone who can read the build Job "
+        "or its Pod in the build namespace, and may be recorded in the pushed image's history. The "
+        "cloudbuild_gke backend mounts the project download token (IDEGYM_AUTH_TOKEN) as a BuildKit "
+        "secret instead; plugin secret_build_args are build args on every backend. Keep the build "
+        "namespace's RBAC tight and prefer short-lived, narrowly scoped tokens."
+    )
 
 
 @dataclass(frozen=True)
@@ -99,14 +146,15 @@ class KanikoImageBuilder(ImageBuilder):
         node_pool_preference_weight: int = 100,
         *,
         max_timeout_seconds: int = 7200,
-        secret_manager_client: Optional[object] = None,
     ):
         self._ttl_seconds_after_finished = ttl_seconds_after_finished
         self._insecure_registry = insecure_registry
         self._node_pool_taint_key = node_pool_taint_key
         self._node_pool_preference_weight = node_pool_preference_weight
         self._max_timeout_seconds = max_timeout_seconds
-        self._secret_manager_client = secret_manager_client
+
+    def validate_spec(self, spec: ImageBuildSpec) -> None:
+        validate_kaniko_spec(spec)
 
     async def submit_build(
         self,
@@ -140,14 +188,13 @@ class KanikoImageBuilder(ImageBuilder):
         else:
             context = None
 
-        # Kaniko has no secret mounts, so a declared secret can only travel as a build arg, which
-        # records its value in the image history. Recorded on the handle as well as logged, so the
-        # caveat outlives the build.
-        secret_values = await resolve_secret_values(spec.secrets, client=self._secret_manager_client)
+        # The credentials Kaniko still accepts travel as build args. Recorded on the handle as well
+        # as logged, so the caveat outlives the build; both carry the names, never the values.
         warnings: list[str] = []
-        if secret_values:
-            warning = build_arg_exposure_warning(list(secret_values))
-            logger.warning(warning, backend="kaniko", secret_ids=sorted(secret_values))
+        credentials = build_arg_credentials(spec)
+        if credentials:
+            warning = build_arg_exposure_warning(credentials)
+            logger.warning(warning, backend="kaniko", credentials=credentials)
             warnings.append(warning)
 
         # A Kaniko build runs in a pod rather than on a hosted worker, so its lever is the per-image
@@ -176,7 +223,6 @@ class KanikoImageBuilder(ImageBuilder):
             node_pool_preference_weight=self._node_pool_preference_weight,
             secret_build_args=spec.secret_build_args,
             context=context,
-            build_args=secret_values,
         )
 
         # Kaniko has no build timeout of its own, so a per-request one is only the monitor's

@@ -152,8 +152,15 @@ class ImageBuildService:
         images = Image.load_all(path.read_text())
         logger.info(f"Parsed {len(images)} image definition(s) from YAML")
 
-        for image in images:
-            spec = image.to_spec()
+        specs = [image.to_spec() for image in images]
+        # Every definition is checked before any is submitted, so one the backend must refuse — a
+        # Kaniko image with `secrets`, say — fails the whole request instead of leaving the builds
+        # ahead of it running.
+        for spec in specs:
+            self._builder.validate_spec(spec)
+            self.resolve_tag(spec)
+
+        for spec in specs:
             job_name = await self.build_and_push_single_image(spec, request_id=request_id)
             job_names.append(job_name)
 

@@ -183,14 +183,20 @@ def handle_async_task_exceptions(operation_description: str, error_availability_
 
 
 def _extract_relevant_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Return only the kwargs that are primitives or Pydantic models (safe to log/serialize)."""
+    """Return only the kwargs that are primitives or Pydantic models (safe to log/serialize).
+
+    A model field declared ``repr=False`` is left out, since that is how a model marks a field
+    that may hold a credential (``BuildFromYamlRequest.yaml_content``, ``Authorization.token``).
+    The result is both logged and echoed in the error response, so it must hold no such value.
+    """
     relevant_kwargs = {}
 
     for key, value in kwargs.items():
         if isinstance(value, (str, int, float, bool, NoneType)):
             relevant_kwargs[key] = value
         elif isinstance(value, BaseModel):
-            relevant_kwargs[key] = value.model_dump() if hasattr(value, "model_dump") else str(value)
+            hidden = {name for name, field in type(value).model_fields.items() if not field.repr}
+            relevant_kwargs[key] = value.model_dump(exclude=hidden)
 
     return relevant_kwargs
 
