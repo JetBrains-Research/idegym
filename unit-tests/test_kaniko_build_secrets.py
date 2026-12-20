@@ -14,15 +14,33 @@ from secrets import token_hex
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+import structlog
+from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.testclient import TestClient
 from idegym.api.config import BuildConfig
 from idegym.api.exceptions import UnsupportedBuildSpecError
 from idegym.api.orchestrator.build import BuildFromYamlRequest
+from idegym.backend.utils.image_builder import kaniko
 from idegym.backend.utils.image_builder.kaniko import KanikoImageBuilder
 from idegym.image.builder import Image
 from idegym.orchestrator.image_build_service import ImageBuildService
+from idegym.orchestrator.main import handle_request_validation_error
 from idegym.orchestrator.router.build_images import build_and_push, build_and_push_with_config
+from idegym.orchestrator.util import decorators
 from structlog.testing import capture_logs
+
+
+@pytest.fixture(autouse=True)
+def _uncached_loggers(mocker):
+    """Rebind the module loggers the tests read, so ``capture_logs`` sees them.
+
+    ``configure_logging`` sets ``cache_logger_on_first_use``; once another test has run it, these
+    module loggers are bound for good and ``capture_logs`` captures nothing from them.
+    """
+    for module in (kaniko, decorators):
+        mocker.patch.object(module, "logger", structlog.get_logger(module.__name__))
+
 
 pytestmark = pytest.mark.unit
 
@@ -197,3 +215,39 @@ async def test_a_failed_build_request_does_not_echo_its_yaml(mocker):
     assert token not in error.value.detail
     assert logs
     assert token not in repr(logs)
+
+
+async def test_an_invalid_definition_does_not_echo_its_token(mocker, tmp_path):
+    """A pydantic ValidationError quotes the whole definition, token included."""
+    token = token_hex(16)
+    path = tmp_path / "images.yaml"
+    path.write_text(
+        "images:\n"
+        + _project_yaml(token).rstrip("\n")
+        + "\n    tag: registry.example/team/img:1\n    registry: registry.example/other\n"
+    )
+    service = ImageBuildService(builder=mocker.MagicMock())
+
+    with pytest.raises(ValueError, match="Invalid image definition") as error:
+        await service.build_and_push_images(path=path)
+
+    assert token not in str(error.value)
+    assert error.value.__cause__ is None
+    assert error.value.__suppress_context__
+
+
+def test_a_request_validation_error_does_not_echo_the_yaml():
+    """FastAPI's default 422 returns each error's ``input``, which for a build request is the YAML."""
+    token = token_hex(16)
+    app = FastAPI()
+    app.add_exception_handler(RequestValidationError, handle_request_validation_error)
+
+    @app.post("/build")
+    async def build(request: BuildFromYamlRequest):
+        return {}
+
+    response = TestClient(app).post("/build", json={"yaml_content": f"token: {token}\nbad: [unclosed"})
+
+    assert response.status_code == 422
+    assert "Yaml content is not valid" in response.text
+    assert token not in response.text
