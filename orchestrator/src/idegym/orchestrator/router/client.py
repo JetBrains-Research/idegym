@@ -20,6 +20,7 @@ from idegym.orchestrator.database.helpers import (
     create_async_operation,
     find_alive_servers,
     safely_register_new_client_in_db,
+    settle_server_deletion,
     update_client_status,
     update_operation_status,
     update_operation_with_error,
@@ -183,12 +184,14 @@ async def _task_stop_client(
     has_deletion_errors = False
     for server_info in servers_info:
         try:
-            # Delete first, as in _task_stop_server, so a failed delete is recorded as DELETION_FAILED.
+            # As in _task_stop_server: DELETION_FAILED takes the row out of the reuse pool before the delete,
+            # and STOPPED is settled only from DELETION_FAILED once the delete succeeded.
+            await update_server_status(server_id=server_info.id, availability_status=AvailabilityStatus.DELETION_FAILED)
             await clean_up_server(
                 name=server_info.generated_name,
                 namespace=namespace,
             )
-            await update_server_status(server_id=server_info.id, availability_status=AvailabilityStatus.STOPPED)
+            await settle_server_deletion(server_id=server_info.id)
             logger.info(f"Successfully stopped IdeGYM server {server_info.generated_name}")
 
         except Exception:

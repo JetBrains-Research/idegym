@@ -38,6 +38,7 @@ from idegym.orchestrator.database.helpers import (
     find_matching_finished_server_in_db,
     get_owned_server,
     list_client_servers,
+    settle_server_deletion,
     update_operation_status,
     update_operation_with_error,
     update_server_owner,
@@ -595,16 +596,19 @@ async def _task_stop_server(
             f"Could not mark operation {async_operation_id} IN_PROGRESS; deleting {server_generated_name} anyway",
             exc_info=True,
         )
-    # Delete before writing STOPPED: STOPPED releases quota, and a failed delete must leave the row
-    # non-terminal so the decorator can record DELETION_FAILED, which holds quota until the watcher settles it.
+    # DELETION_FAILED takes the row out of the reuse pool before the delete starts and keeps its quota, so
+    # a concurrent finish and reuse cannot claim a server that is being deleted. STOPPED is written only
+    # after the delete succeeds, and only from DELETION_FAILED, so it can never overwrite a claimed row;
+    # a failed delete leaves the row DELETION_FAILED for the watcher to settle.
+    await update_server_status(
+        server_id=server_id,
+        availability_status=AvailabilityStatus.DELETION_FAILED,
+    )
     await clean_up_server(
         name=server_generated_name,
         namespace=namespace,
     )
-    await update_server_status(
-        server_id=server_id,
-        availability_status=AvailabilityStatus.STOPPED,
-    )
+    await settle_server_deletion(server_id=server_id)
     await update_operation_status(
         async_operation_id=async_operation_id,
         async_operation_status=AsyncOperationStatus.SUCCEEDED,

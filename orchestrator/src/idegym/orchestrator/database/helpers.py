@@ -31,6 +31,7 @@ from idegym.orchestrator.database.database import (
     save_snapshot_job,
     save_snapshot_prepare_batch,
     save_snapshot_prepare_request,
+    settle_deletion_failed_server,
     update_async_operation,
     update_client_heartbeat,
     update_idegym_server_heartbeat,
@@ -253,6 +254,12 @@ async def find_alive_servers(db: AsyncSession, client_id: UUID) -> list[AliveSer
 async def update_server_status(db: AsyncSession, server_id: int, availability_status: AvailabilityStatus):
     await update_idegym_server_heartbeat(db=db, server_id=server_id, availability=availability_status)
     logger.info(f"Updated IdeGYM server with ID {server_id} status to {availability_status}")
+
+
+@with_db_session
+async def settle_server_deletion(db: AsyncSession, server_id: int):
+    await settle_deletion_failed_server(db, server_id)
+    logger.info(f"Settled IdeGYM server with ID {server_id} as STOPPED")
 
 
 @with_db_session
