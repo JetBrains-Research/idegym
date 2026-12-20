@@ -12,7 +12,13 @@ from idegym.api.orchestrator.operations import (
     AsyncOperationStatus,
     AsyncOperationStatusResponse,
 )
-from idegym.client.exceptions import IdeGYMConnectionError, IdeGYMHTTPError, IdeGYMTimeoutError, http_error
+from idegym.client.exceptions import (
+    IdeGYMConnectionError,
+    IdeGYMHTTPError,
+    IdeGYMNotFoundError,
+    IdeGYMTimeoutError,
+    http_error,
+)
 from idegym.utils.logging import get_logger
 from pydantic import BaseModel, Field
 
@@ -37,6 +43,10 @@ class PollingConfig(BaseModel):
 
 # How long past the deadline the final poll, sent at the deadline, may take to answer.
 _FINAL_POLL_ALLOWANCE_IN_SEC = 10.0
+
+_ENDED_STATUSES = frozenset(
+    {AsyncOperationStatus.SUCCEEDED, AsyncOperationStatus.FAILED, AsyncOperationStatus.CANCELLED}
+)
 
 S = TypeVar("S", bound=BaseModel)
 E = TypeVar("E", bound=BaseModel)
@@ -224,6 +234,14 @@ class HTTPUtils:
                     full_status_raw = await self.make_request("GET", f"/api/operations/status/{operation_id}")
                     full_status = AsyncOperationStatusResponse.model_validate(full_status_raw)
                     short_status = AsyncOperationStatus(full_status.status)
+
+                    if short_status in _ENDED_STATUSES and full_status.payloads_expired_at is not None:
+                        # Retention cleared the result: returning None would read as an empty result.
+                        raise IdeGYMNotFoundError(
+                            f"Async operation {operation_id} ended with status {short_status}, "
+                            "but its result was removed by operation retention",
+                            status_code=HTTPStatus.GONE,
+                        )
 
                     if short_status is AsyncOperationStatus.SUCCEEDED:
                         return self._parse_async_operation_response(
