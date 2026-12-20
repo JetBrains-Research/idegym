@@ -124,9 +124,11 @@ Idea(
 ```
 
 For a download behind authentication, set `auth_env` to the name of a build-time environment
-variable holding the credential. It is consumed as a build **secret** (surfaced via
-`get_build_secrets()` and sent as an `Authorization` header), never promoted to an `ENV` or
-echoed to the build log, so it does not persist in an image layer.
+variable holding the credential. It is surfaced via `get_build_secrets()`, passed to the build as a
+`--build-arg` and sent as an `Authorization` header, never promoted to an `ENV` or echoed to the
+build log, so it does not persist as an image `ENV`. The value is still visible to whoever can read
+the build Job (Kaniko) or Build request (Cloud Build); see
+[private downloads](/reference/image_builder#private-downloads-which-backend).
 
 ## View source
 
