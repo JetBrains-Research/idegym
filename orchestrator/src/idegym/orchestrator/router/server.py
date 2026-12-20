@@ -541,7 +541,7 @@ async def _task_start_server(
         message = f"Error creating IdeGYM server for client ID {request.client_id} with tag {request.image_tag}"
         logger.exception(message)
 
-        await clean_kubernetes(request, server_generated_name)
+        deleted = await clean_kubernetes(request, server_generated_name)
 
         await update_operation_with_error(
             async_operation_id=async_operation_id,
@@ -553,20 +553,25 @@ async def _task_start_server(
         if server_id:
             await update_server_status(
                 server_id=server_id,
-                availability_status=AvailabilityStatus.FAILED_TO_START,
+                # A failed delete may leave the Deployment running, so keep the quota held.
+                availability_status=AvailabilityStatus.FAILED_TO_START
+                if deleted
+                else AvailabilityStatus.DELETION_FAILED,
             )
 
 
-async def clean_kubernetes(request, server_generated_name):
+async def clean_kubernetes(request, server_generated_name) -> bool:
     try:
         await clean_up_server(name=server_generated_name, namespace=request.namespace)
         logger.info(
             f"Deleted k8s resources for IdeGYM server {server_generated_name} in namespace {request.namespace} after startup failure"
         )
+        return True
     except Exception as k8s_e:  # noqa: BLE001  # best-effort k8s cleanup after startup failure
         logger.warning(
             f"Failed to delete k8s resources for {server_generated_name} during cleanup after startup failure: {k8s_e}"
         )
+        return False
 
 
 @handle_async_task_exceptions(

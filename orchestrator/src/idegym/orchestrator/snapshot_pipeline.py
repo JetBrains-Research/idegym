@@ -207,6 +207,8 @@ async def _cleanup_server(server_id: int, server_generated_name: str, namespace:
         await clean_up_server(name=server_generated_name, namespace=namespace)
     except Exception:
         logger.exception(f"Failed to clean up server {server_generated_name} after snapshot pipeline job")
+        # The Deployment may still be running, so keep the quota held until the watcher settles it.
+        availability = AvailabilityStatus.DELETION_FAILED
     try:
         await update_server_status(server_id=server_id, availability_status=availability)
     except Exception:
