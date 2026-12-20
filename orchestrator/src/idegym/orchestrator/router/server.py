@@ -579,18 +579,26 @@ async def _task_stop_server(
     namespace: str,
     async_operation_id: int,
 ):
-    await update_operation_status(
-        async_operation_id=async_operation_id,
-        async_operation_status=AsyncOperationStatus.IN_PROGRESS,
-        orchestrator_pod=env.get("__POD_NAME"),
+    try:
+        await update_operation_status(
+            async_operation_id=async_operation_id,
+            async_operation_status=AsyncOperationStatus.IN_PROGRESS,
+            orchestrator_pod=env.get("__POD_NAME"),
+        )
+    except Exception:
+        logger.warning(
+            f"Could not mark operation {async_operation_id} IN_PROGRESS; deleting {server_generated_name} anyway",
+            exc_info=True,
+        )
+    # Delete before writing STOPPED: STOPPED releases quota, and a failed delete must leave the row
+    # non-terminal so the decorator can record DELETION_FAILED, which holds quota until the watcher settles it.
+    await clean_up_server(
+        name=server_generated_name,
+        namespace=namespace,
     )
     await update_server_status(
         server_id=server_id,
         availability_status=AvailabilityStatus.STOPPED,
-    )
-    await clean_up_server(
-        name=server_generated_name,
-        namespace=namespace,
     )
     await update_operation_status(
         async_operation_id=async_operation_id,

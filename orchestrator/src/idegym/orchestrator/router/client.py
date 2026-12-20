@@ -168,20 +168,27 @@ async def _task_stop_client(
 ):
     logger.info(f"Stopping client with ID {client_id} in namespace {namespace} in background")
 
-    await update_operation_status(
-        async_operation_id=async_operation_id,
-        async_operation_status=AsyncOperationStatus.IN_PROGRESS,
-        orchestrator_pod=env.get("__POD_NAME"),
-    )
+    try:
+        await update_operation_status(
+            async_operation_id=async_operation_id,
+            async_operation_status=AsyncOperationStatus.IN_PROGRESS,
+            orchestrator_pod=env.get("__POD_NAME"),
+        )
+    except Exception:
+        logger.warning(
+            f"Could not mark operation {async_operation_id} IN_PROGRESS; stopping servers of {client_id} anyway",
+            exc_info=True,
+        )
 
     has_deletion_errors = False
     for server_info in servers_info:
         try:
-            await update_server_status(server_id=server_info.id, availability_status=AvailabilityStatus.STOPPED)
+            # Delete first, as in _task_stop_server, so a failed delete is recorded as DELETION_FAILED.
             await clean_up_server(
                 name=server_info.generated_name,
                 namespace=namespace,
             )
+            await update_server_status(server_id=server_info.id, availability_status=AvailabilityStatus.STOPPED)
             logger.info(f"Successfully stopped IdeGYM server {server_info.generated_name}")
 
         except Exception:
