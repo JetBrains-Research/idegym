@@ -501,6 +501,9 @@ response = await client.snapshot_server(server_id=...)
 print(response.snapshot_id)
 ```
 
+For a complete, runnable round trip — snapshot a server, then restore a second server from it, with cleanup on
+failure — see the [pod snapshot example](https://github.com/JetBrains-Research/idegym/tree/main/examples/snapshots).
+
 ---
 ## Step 11: MCP Sessions and Ingress Affinity
 
