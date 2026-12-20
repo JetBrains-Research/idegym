@@ -367,11 +367,37 @@ Set these environment variables on the orchestrator deployment:
 | Variable                             | Description                                              | Default                |
 |--------------------------------------|----------------------------------------------------------|------------------------|
 | `IDEGYM_NODE_POOL_ENABLED`           | Enable dedicated node pool scheduling                    | `False`                |
-| `IDEGYM_NODE_POOL_TAINT_KEY`         | Taint/label key on dedicated nodes                       | `jetbrains.com/idegym` |
+| `IDEGYM_NODE_POOL_TAINT_KEYS`        | Comma-separated taint keys on dedicated nodes            | `jetbrains.com/idegym` |
 | `IDEGYM_NODE_POOL_PREFERENCE_WEIGHT` | Scheduling weight (1-100) for preferring dedicated nodes | `100`                  |
 
 When enabled, all dynamically created pods (sandbox servers, Kaniko image builds, and node holders)
-receive a preferred node affinity and toleration matching the configured key.
+receive a `NoSchedule` toleration for each configured key, and a preferred node affinity for nodes
+carrying a label with the **first** key. The Helm chart enables the feature and sets the keys from
+`nodePool.taintKeys`.
+
+A node admits a pod only once every one of its `NoSchedule` taints is tolerated, so list all of them
+when the pool carries more than one, such as the `nvidia.com/gpu` taint GKE puts on GPU nodes:
+
+```yaml
+nodePool:
+  taintKeys:
+    - jetbrains.com/idegym
+    - nvidia.com/gpu
+```
+
+Put the key that is also a node label first: the preference matches only that one, because the
+other taints usually have no label of the same name. Each toleration covers its key and the
+`NoSchedule` effect only. The orchestrator and watcher pods themselves are placed by
+`deployment.tolerations` and `watcher.tolerations`, which this list does not change.
+
+The keys are validated when the configuration loads: an empty value, a blank entry (`a,,b` or a
+trailing comma), a duplicate, or anything that is not a valid Kubernetes key (`key=value`,
+`key:NoSchedule`) stops the service with a validation error. The chart refuses to render an empty
+`nodePool.taintKeys` list.
+
+`IDEGYM_NODE_POOL_TAINT_KEY`, the single-key variable earlier releases read, is still accepted, in
+the same comma-separated form; the service logs a deprecation warning when it supplies the value.
+`IDEGYM_NODE_POOL_TAINT_KEYS` takes precedence when both are set.
 
 ### Clusters with slow node provisioning
 
