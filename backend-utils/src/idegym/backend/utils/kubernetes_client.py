@@ -6,14 +6,14 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from math import inf
 from os import environ as env
-from random import getrandbits
+from random import getrandbits, uniform
 from time import monotonic
 from typing import Any, Optional, cast
 
 from idegym.api import __version__
 from idegym.api.config import SchedulingConfig
 from idegym.api.download import DownloadRequest
-from idegym.api.exceptions import ResourceDeletionFailedException
+from idegym.api.exceptions import KubernetesUnavailableException, ResourceDeletionFailedException
 from idegym.api.orchestrator.servers import (
     POD_SNAPSHOT_NAME_ANNOTATION,
     SAFE_TO_EVICT_ANNOTATION,
@@ -472,9 +472,13 @@ async def deploy_server(
     )
 
     async with async_kube_api() as (apps, _, core, policy, _):
-        deployment = await apps.create_namespaced_deployment(
+        # An AlreadyExists Deployment is read back rather than skipped: the owner references need its uid.
+        deployment = await _create_with_retries(
+            create=apps.create_namespaced_deployment,
             body=deployment,
+            name=server_name,
             namespace=namespace,
+            read=apps.read_namespaced_deployment,
         )
 
         owner_reference = V1OwnerReference(
@@ -488,15 +492,70 @@ async def deploy_server(
         pdb.metadata.owner_references = [owner_reference]
 
         await gather(
-            core.create_namespaced_service(
+            _create_with_retries(
+                create=core.create_namespaced_service,
                 body=service,
+                name=server_name,
                 namespace=namespace,
             ),
-            policy.create_namespaced_pod_disruption_budget(
+            _create_with_retries(
+                create=policy.create_namespaced_pod_disruption_budget,
                 body=pdb,
+                name=server_name,
                 namespace=namespace,
             ),
         )
+
+
+# Under a burst of concurrent creates the API server answers 409 Conflict when the ResourceQuota
+# admission controller loses its optimistic-concurrency update, and 429 / 5xx under load. Nothing
+# retries those for the caller. Jittered exponential backoff, ~30 s worst case.
+_CREATE_RETRY_ATTEMPTS = 8
+_CREATE_RETRY_BASE_SECONDS = 0.5
+_CREATE_RETRY_MAX_SECONDS = 8.0
+_RETRYABLE_CREATE_STATUSES = frozenset({409, 429, 500, 502, 503, 504})
+
+
+def _api_exception_reason(ex: ApiException) -> str:
+    """The Kubernetes Status ``reason`` carried in an ApiException body, or '' if there is none."""
+    try:
+        return json.loads(ex.body or "{}").get("reason") or ""
+    except (TypeError, ValueError, AttributeError):
+        return ""
+
+
+async def _create_with_retries[T](
+    create: Callable[..., Awaitable[T]],
+    body: Any,
+    name: str,
+    namespace: str,
+    read: Optional[Callable[..., Awaitable[T]]] = None,
+) -> Optional[T]:
+    """
+    Create a namespaced resource, retrying the API server's transient rejections.
+
+    409 ``AlreadyExists`` means an earlier attempt landed although its response was lost (a 5xx
+    after the write), so it counts as created: the existing object is read back when ``read`` is
+    given, and ``None`` is returned otherwise. Any other non-retryable status is raised as is.
+    """
+    for attempt in range(1, _CREATE_RETRY_ATTEMPTS + 1):
+        try:
+            return await create(body=body, namespace=namespace)
+        except ApiException as ex:
+            reason = _api_exception_reason(ex)
+            if ex.status == 409 and reason == "AlreadyExists":
+                logger.info(f"{body.kind} '{name}' already exists in namespace '{namespace}'; using it.")
+                return await read(name=name, namespace=namespace) if read else None
+            if ex.status not in _RETRYABLE_CREATE_STATUSES or attempt == _CREATE_RETRY_ATTEMPTS:
+                raise
+            backoff = min(_CREATE_RETRY_MAX_SECONDS, _CREATE_RETRY_BASE_SECONDS * 2 ** (attempt - 1))
+            backoff *= uniform(0.5, 1.0)
+            logger.warning(
+                f"{body.kind} '{name}' create rejected with {ex.status} {reason} "
+                f"(attempt {attempt}/{_CREATE_RETRY_ATTEMPTS}); retrying in {backoff:.1f}s"
+            )
+            await sleep(backoff)
+    raise AssertionError("unreachable: the last attempt returns or raises")
 
 
 def _seconds(value: float) -> str:
@@ -840,6 +899,16 @@ async def list_pods(label_selector: str, namespace: str) -> list[V1Pod]:
         return (await core.list_namespaced_pod(namespace=namespace, label_selector=label_selector)).items
 
 
+async def list_sandbox_resources(label_selector: str, namespace: str) -> tuple[list[V1Deployment], list[V1Service]]:
+    """Return the Deployments and Services in a namespace matching the label selector."""
+    async with async_kube_api() as (apps, _, core, _, _):
+        deployments, services = await gather(
+            apps.list_namespaced_deployment(namespace=namespace, label_selector=label_selector),
+            core.list_namespaced_service(namespace=namespace, label_selector=label_selector),
+        )
+    return deployments.items, services.items
+
+
 async def pod_phase_and_readiness(label_selector: str, namespace: str) -> tuple[Optional[str], bool]:
     """Return the phase of the server's pod and whether every container in it is ready.
 
@@ -927,9 +996,11 @@ async def exists_with_retries(
     """
     Check whether a named Kubernetes resource exists, with exponential-backoff retries.
 
-    Returns True if found, False if not found or all attempts are exhausted.
+    Returns True if found and False if not found. Raises KubernetesUnavailableException when every
+    attempt fails, so a caller cannot mistake an unreachable API server for an absent resource.
     Re-raises CancelledError immediately.
     """
+    last_error: Optional[Exception] = None
     for attempt in range(max_retries):
         try:
             results = await query_func(
@@ -940,6 +1011,7 @@ async def exists_with_retries(
         except CancelledError:
             raise
         except Exception as ex:
+            last_error = ex
             if attempt < max_retries - 1:
                 backoff = 2**attempt
                 logger.warning(
@@ -950,7 +1022,9 @@ async def exists_with_retries(
                 await sleep(backoff)
             else:
                 logger.exception(f"Failed to query {resource_type} '{resource_name}' after {max_retries} attempts!")
-    return False
+    raise KubernetesUnavailableException(
+        f"Could not query {resource_type} '{resource_name}' in namespace '{namespace}' after {max_retries} attempts"
+    ) from last_error
 
 
 async def check_and_delete(
@@ -961,7 +1035,10 @@ async def check_and_delete(
     namespace: str,
     max_retries: int = 3,
 ) -> bool:
-    """Delete a resource if it exists. Returns True if absent or successfully deleted."""
+    """
+    Delete a resource if it exists. Returns True if absent or successfully deleted, False if the
+    delete failed. Propagates KubernetesUnavailableException when the existence check itself fails.
+    """
     exists = await exists_with_retries(
         query_func=query_func,
         resource_name=resource_name,
@@ -983,11 +1060,13 @@ async def check_and_delete(
     )
 
 
-async def clean_up_server(name: str, namespace: str, max_retries: int = 3):
+async def clean_up_server(name: str, namespace: str, max_retries: int = 3) -> None:
     """
-    Delete the Deployment for a server.
+    Delete the Deployment for a server; its Service and PodDisruptionBudget follow through owner references.
 
-    Raises ResourceDeletionFailedException if the Deployment cannot be deleted.
+    Raises ResourceDeletionFailedException if the Deployment cannot be deleted, and
+    KubernetesUnavailableException if the API server cannot even be asked whether it exists, so the
+    caller records a failure instead of a false success.
     """
     async with async_kube_api() as (apps, _, _, _, _):
         deployment_deleted = await check_and_delete(
@@ -1000,6 +1079,20 @@ async def clean_up_server(name: str, namespace: str, max_retries: int = 3):
         )
         if not deployment_deleted:
             raise ResourceDeletionFailedException(f"Failed to clean up deployment: {name}")
+
+
+async def delete_service(name: str, namespace: str, max_retries: int = 3) -> None:
+    """Delete a Service, treating one that is already gone as deleted. Raises ResourceDeletionFailedException."""
+    async with async_kube_api() as (_, _, core, _, _):
+        deleted = await delete_with_retries(
+            delete_func=core.delete_namespaced_service,
+            resource_type="service",
+            resource_name=name,
+            namespace=namespace,
+            max_retries=max_retries,
+        )
+    if not deleted:
+        raise ResourceDeletionFailedException(f"Failed to delete service: {name}")
 
 
 async def restart_pods(
