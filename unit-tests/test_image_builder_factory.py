@@ -22,12 +22,12 @@ def test_factory_passes_kaniko_runtime_knobs():
     builder = build_image_builder(
         BuildConfig(),
         insecure_registry=True,
-        node_pool_taint_key="jetbrains.com/idegym",
+        node_pool_taint_keys=["jetbrains.com/idegym", "nvidia.com/gpu"],
         node_pool_preference_weight=42,
     )
     assert isinstance(builder, KanikoImageBuilder)
     assert builder._insecure_registry is True
-    assert builder._node_pool_taint_key == "jetbrains.com/idegym"
+    assert builder._node_pool_taint_keys == ["jetbrains.com/idegym", "nvidia.com/gpu"]
     assert builder._node_pool_preference_weight == 42
 
 
