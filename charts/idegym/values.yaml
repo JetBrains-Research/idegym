@@ -80,7 +80,9 @@ watcher:
     # (lock 10000, statement 30000, idle in transaction 60000), 0 disables the timeout.
     lockTimeoutMs: ""
     statementTimeoutMs: ""
-    idleInTransactionTimeoutMs: ""
+    # The cleanup pass keeps a transaction open across Kubernetes calls while it holds its advisory
+    # lock, so an idle-in-transaction timeout would kill the session and drop the lock mid-pass.
+    idleInTransactionTimeoutMs: "0"
   resources: { }
   securityContext: { }
   serviceAccount:
