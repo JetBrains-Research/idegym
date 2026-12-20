@@ -7,7 +7,7 @@ from urllib.parse import quote
 from idegym.api.auth import BasicAuth
 from idegym.api.image_build import BuildBackend
 from idegym.api.memory import MemoryQuantity
-from idegym.api.type import Duration, HttpUrl, IPvAddress, LogLevelName
+from idegym.api.type import Duration, HttpUrl, IPvAddress, KubernetesLabelKey, LogLevelName
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -208,10 +208,35 @@ class NodePoolConfig(ConfigModel):
     env_segment = "NODE_POOL"
 
     enabled: bool = Field(description="Enable dedicated node pool scheduling", default=False)
-    taint_key: str = Field(description="Taint key applied to dedicated pool nodes", default="jetbrains.com/idegym")
+    taint_keys: list[KubernetesLabelKey] = env(
+        legacy=["IDEGYM_NODE_POOL_TAINT_KEY"],
+        description="Keys of the NoSchedule taints on dedicated pool nodes; every pod IdeGYM creates tolerates "
+        "each of them. The first key is also the node label the soft node affinity prefers. Set from the "
+        "environment as a comma-separated list.",
+        min_length=1,
+        default_factory=lambda: ["jetbrains.com/idegym"],
+    )
     preference_weight: int = Field(
         description="Weight (1-100) for preferring dedicated pool nodes", ge=1, le=100, default=100
     )
+
+    @field_validator("taint_keys", mode="before")
+    @classmethod
+    def split_taint_keys(cls, value: Any) -> Any:
+        """Read the environment's comma-separated text as a list.
+
+        A single key is the one-element case, which is what keeps the pre-list
+        ``IDEGYM_NODE_POOL_TAINT_KEY`` working unchanged. Items are not dropped when empty, so a
+        blank value or a stray comma fails as an invalid key rather than shrinking the list.
+        """
+        return [key.strip() for key in value.split(",")] if isinstance(value, str) else value
+
+    @field_validator("taint_keys")
+    @classmethod
+    def reject_duplicate_taint_keys(cls, value: list[str]) -> list[str]:
+        if duplicates := sorted({key for key in value if value.count(key) > 1}):
+            raise ValueError(f"taint keys must be unique, got duplicates: {duplicates}")
+        return value
 
 
 class SchedulingConfig(ConfigModel):

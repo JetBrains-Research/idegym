@@ -148,7 +148,7 @@ async def _task_spin_up_client_nodes(
         client_name=client.name,
         namespace=namespace,
         nodes_count=nodes_count,
-        node_pool_taint_key=node_pool.taint_key if node_pool.enabled else None,
+        node_pool_taint_keys=node_pool.taint_keys if node_pool.enabled else (),
         node_pool_preference_weight=node_pool.preference_weight,
         scheduling=scheduling,
     )

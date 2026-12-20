@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from http import HTTPStatus
 from typing import Optional
 from uuid import UUID
@@ -8,6 +8,7 @@ from idegym.api.orchestrator.servers import SAFE_TO_EVICT_ANNOTATION, managed_la
 from idegym.backend.utils.kubernetes_client import (
     async_kube_api,
     build_node_affinity,
+    build_node_pool_tolerations,
     delete_with_retries,
     wait_for_pods_ready,
 )
@@ -31,7 +32,6 @@ from kubernetes_asyncio.client import (
     V1PodSpec,
     V1PodTemplateSpec,
     V1ResourceRequirements,
-    V1Toleration,
 )
 
 logger = get_logger(__name__)
@@ -78,7 +78,7 @@ async def spin_up_or_update_nodes_for_client(
     client_name: str,
     nodes_count: int,
     namespace: str,
-    node_pool_taint_key: Optional[str] = None,
+    node_pool_taint_keys: Sequence[str] = (),
     node_pool_preference_weight: int = 100,
     runtime_class_name: Optional[str] = None,
     wait_timeout: int = 600,
@@ -142,20 +142,10 @@ async def spin_up_or_update_nodes_for_client(
 
     node_affinity = (
         build_node_affinity(
-            taint_key=node_pool_taint_key,
+            taint_keys=node_pool_taint_keys,
             preference_weight=node_pool_preference_weight,
         )
-        if node_pool_taint_key
-        else None
-    )
-
-    toleration = (
-        V1Toleration(
-            key=node_pool_taint_key,
-            operator="Exists",
-            effect="NoSchedule",
-        )
-        if node_pool_taint_key
+        if node_pool_taint_keys
         else None
     )
 
@@ -179,7 +169,7 @@ async def spin_up_or_update_nodes_for_client(
                 spec=V1PodSpec(
                     containers=[container],
                     runtime_class_name=runtime_class_name,
-                    tolerations=[toleration] if toleration else None,
+                    tolerations=build_node_pool_tolerations(node_pool_taint_keys),
                     affinity=V1Affinity(
                         node_affinity=node_affinity,
                         pod_anti_affinity=pod_anti_affinity,

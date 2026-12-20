@@ -34,7 +34,7 @@ async def build_and_push_with_config(request: BuildFromYamlRequest, config: Conf
         builder = build_image_builder(
             config.orchestrator.build,
             insecure_registry=insecure_registry,
-            node_pool_taint_key=node_pool.taint_key if node_pool.enabled else None,
+            node_pool_taint_keys=node_pool.taint_keys if node_pool.enabled else (),
             node_pool_preference_weight=node_pool.preference_weight,
         )
         build_service = ImageBuildService(

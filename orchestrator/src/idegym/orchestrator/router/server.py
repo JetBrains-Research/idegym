@@ -472,7 +472,7 @@ async def _task_start_server(
                 runtime_class_name=request.runtime_class_name,
                 run_as_root=request.run_as_root,
                 node_selector=request.node_selector,
-                node_pool_taint_key=node_pool.taint_key if node_pool.enabled else None,
+                node_pool_taint_keys=node_pool.taint_keys if node_pool.enabled else (),
                 node_pool_preference_weight=node_pool.preference_weight,
                 resources=resources,
                 environment_variables=environment_variables,

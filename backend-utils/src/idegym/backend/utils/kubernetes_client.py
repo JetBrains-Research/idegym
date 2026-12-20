@@ -1,6 +1,6 @@
 import json
 from asyncio import CancelledError, gather, sleep, timeout
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -98,9 +98,15 @@ V1ResourceList = V1ConfigMapList | V1DeploymentList | V1PodDisruptionBudgetList 
 logger = get_logger(__name__)
 
 
-def build_node_affinity(taint_key: str, preference_weight: int) -> V1NodeAffinity:
+def build_node_affinity(taint_keys: Sequence[str], preference_weight: int) -> V1NodeAffinity:
+    """Prefer nodes labelled with the first node-pool taint key.
+
+    Only the first key: the expressions of one preferred term are ANDed, and the other taints on a
+    pool (``nvidia.com/gpu`` on a GPU pool, say) usually come without a label of the same key, so
+    requiring them all would quietly match no node at all.
+    """
     requirement = V1NodeSelectorRequirement(
-        key=taint_key,
+        key=taint_keys[0],
         operator="Exists",
     )
     term = V1PreferredSchedulingTerm(
@@ -114,14 +120,24 @@ def build_node_affinity(taint_key: str, preference_weight: int) -> V1NodeAffinit
     )
 
 
-def build_node_pool_affinity(taint_key: str, preference_weight: int) -> V1Affinity:
+def build_node_pool_affinity(taint_keys: Sequence[str], preference_weight: int) -> V1Affinity:
     affinity = build_node_affinity(
-        taint_key=taint_key,
+        taint_keys=taint_keys,
         preference_weight=preference_weight,
     )
     return V1Affinity(
         node_affinity=affinity,
     )
+
+
+def build_node_pool_tolerations(taint_keys: Sequence[str]) -> Optional[list[V1Toleration]]:
+    """Tolerate each node-pool taint key, so a pod fits a node that carries several of them.
+
+    A node's ``NoSchedule`` taints must *all* be tolerated for a pod to land there, hence one
+    toleration per key. Each is scoped to its key and the ``NoSchedule`` effect, so a ``NoExecute``
+    taint under the same key still evicts.
+    """
+    return [V1Toleration(key=key, operator="Exists", effect="NoSchedule") for key in taint_keys] or None
 
 
 def get_server_probe_config(server_kind: ServerKind, container_port: int) -> tuple[str, dict[str, str]]:
@@ -266,7 +282,7 @@ async def deploy_server(
     runtime_class_name: Optional[str] = None,
     run_as_root: bool = False,
     node_selector: Optional[dict[str, str]] = None,
-    node_pool_taint_key: Optional[str] = None,
+    node_pool_taint_keys: Sequence[str] = (),
     node_pool_preference_weight: int = 100,
     resources: Optional[V1ResourceRequirements | dict[str, Any]] = None,
     environment_variables: Iterable[V1EnvVar | dict[str, Any]] = (),
@@ -361,22 +377,12 @@ async def deploy_server(
         SNAPSHOT_ID_LABEL: snapshot_id or server_name,
     }
 
-    toleration = (
-        V1Toleration(
-            key=node_pool_taint_key,
-            operator="Exists",
-            effect="NoSchedule",
-        )
-        if node_pool_taint_key
-        else None
-    )
-
     affinity = (
         build_node_pool_affinity(
-            taint_key=node_pool_taint_key,
+            taint_keys=node_pool_taint_keys,
             preference_weight=node_pool_preference_weight,
         )
-        if node_pool_taint_key
+        if node_pool_taint_keys
         else None
     )
 
@@ -386,7 +392,7 @@ async def deploy_server(
         service_account_name=service_account_name,
         runtime_class_name=runtime_class_name,
         node_selector=node_selector,
-        tolerations=[toleration] if toleration else None,
+        tolerations=build_node_pool_tolerations(node_pool_taint_keys),
         affinity=affinity,
         volumes=deserialize_k8s(api_client, list(volumes), "list[V1Volume]") if volumes else None,
     )
@@ -1054,7 +1060,7 @@ async def build_and_push_image_with_kaniko(
     runtime_class_name: Optional[str] = None,
     resources: Optional[V1ResourceRequirements | dict[str, Any]] = None,
     insecure_registry: bool = False,
-    node_pool_taint_key: Optional[str] = None,
+    node_pool_taint_keys: Sequence[str] = (),
     node_pool_preference_weight: int = 100,
     secret_build_args: Optional[list[str]] = None,
     context: Optional[str] = None,
@@ -1192,22 +1198,12 @@ async def build_and_push_image_with_kaniko(
         resources=resources,
     )
 
-    toleration = (
-        V1Toleration(
-            key=node_pool_taint_key,
-            operator="Exists",
-            effect="NoSchedule",
-        )
-        if node_pool_taint_key
-        else None
-    )
-
     affinity = (
         build_node_pool_affinity(
-            taint_key=node_pool_taint_key,
+            taint_keys=node_pool_taint_keys,
             preference_weight=node_pool_preference_weight,
         )
-        if node_pool_taint_key
+        if node_pool_taint_keys
         else None
     )
 
@@ -1254,7 +1250,7 @@ async def build_and_push_image_with_kaniko(
                         else []
                     ),
                     runtime_class_name=runtime_class_name,
-                    tolerations=[toleration] if toleration else None,
+                    tolerations=build_node_pool_tolerations(node_pool_taint_keys),
                     affinity=affinity,
                 ),
             ),
