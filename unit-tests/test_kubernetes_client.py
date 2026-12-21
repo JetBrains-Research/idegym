@@ -64,14 +64,51 @@ async def test_pod_overrides_merge_pod_level_fields(kube_clients):
 
 
 async def test_pod_overrides_concatenate_lists_keeping_managed_entries(kube_clients):
-    # node_pool_taint_key adds a managed toleration; an override toleration is appended, not replaced.
+    # node_pool_taint_keys adds managed tolerations; an override toleration is appended, not replaced.
     pod = await _deploy_and_get_pod_spec(
         kube_clients,
-        node_pool_taint_key="node-pool",
+        node_pool_taint_keys=["node-pool"],
         pod_overrides={"tolerations": [{"key": "dedicated", "operator": "Exists", "effect": "NoSchedule"}]},
     )
     toleration_keys = {t.key for t in pod.tolerations}
     assert toleration_keys == {"node-pool", "dedicated"}
+
+
+def _toleration_triples(pod_spec) -> list[tuple[str, str, str]]:
+    return [(t.key, t.operator, t.effect) for t in pod_spec.tolerations or ()]
+
+
+def _preferred_node_label_keys(node_affinity) -> list[list[str]]:
+    terms = node_affinity.preferred_during_scheduling_ignored_during_execution
+    return [[expression.key for expression in term.preference.match_expressions] for term in terms]
+
+
+async def test_deploy_without_node_pool_sets_no_toleration_or_affinity(kube_clients):
+    pod = await _deploy_and_get_pod_spec(kube_clients)
+    assert pod.tolerations is None
+    assert pod.affinity is None
+
+
+async def test_deploy_with_one_node_pool_taint_keeps_the_single_key_spec(kube_clients):
+    pod = await _deploy_and_get_pod_spec(kube_clients, node_pool_taint_keys=["jetbrains.com/idegym"])
+    assert _toleration_triples(pod) == [("jetbrains.com/idegym", "Exists", "NoSchedule")]
+    assert _preferred_node_label_keys(pod.affinity.node_affinity) == [["jetbrains.com/idegym"]]
+
+
+async def test_deploy_tolerates_every_node_pool_taint_and_prefers_only_the_first(kube_clients):
+    """A node is usable only once all of its NoSchedule taints are tolerated; the preference must
+    not AND in keys (``nvidia.com/gpu``) the pool's nodes carry as taints but not as labels."""
+    pod = await _deploy_and_get_pod_spec(
+        kube_clients,
+        node_pool_taint_keys=["grazie", "nvidia.com/gpu"],
+        node_pool_preference_weight=40,
+    )
+    assert _toleration_triples(pod) == [
+        ("grazie", "Exists", "NoSchedule"),
+        ("nvidia.com/gpu", "Exists", "NoSchedule"),
+    ]
+    assert _preferred_node_label_keys(pod.affinity.node_affinity) == [["grazie"]]
+    assert pod.affinity.node_affinity.preferred_during_scheduling_ignored_during_execution[0].weight == 40
 
 
 async def test_pod_overrides_can_add_sidecar_without_dropping_server(kube_clients):
@@ -230,6 +267,22 @@ async def test_kaniko_secret_forwarding_does_not_clobber_job_name(mocker):
     mocker.patch.dict("os.environ", {"PLUGIN_TOKEN": "s3cr3t"}, clear=False)
     body = await _kaniko_job_body(mocker, secret_build_args=["PLUGIN_TOKEN"])
     assert body.metadata.name.startswith("kaniko-build-")
+
+
+async def test_kaniko_job_tolerates_every_node_pool_taint(mocker):
+    body = await _kaniko_job_body(mocker, node_pool_taint_keys=["grazie", "nvidia.com/gpu"])
+    pod = body.spec.template.spec
+    assert _toleration_triples(pod) == [
+        ("grazie", "Exists", "NoSchedule"),
+        ("nvidia.com/gpu", "Exists", "NoSchedule"),
+    ]
+    assert _preferred_node_label_keys(pod.affinity.node_affinity) == [["grazie"]]
+
+
+async def test_kaniko_job_without_node_pool_sets_no_toleration_or_affinity(mocker):
+    pod = (await _kaniko_job_body(mocker)).spec.template.spec
+    assert pod.tolerations is None
+    assert pod.affinity is None
 
 
 # ---------------------------------------------------------------------------

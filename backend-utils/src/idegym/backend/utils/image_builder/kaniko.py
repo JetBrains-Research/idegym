@@ -1,4 +1,5 @@
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from os import environ as env
 from typing import Optional
@@ -95,7 +96,7 @@ class KanikoImageBuilder(ImageBuilder):
         self,
         ttl_seconds_after_finished: int = 300,
         insecure_registry: bool = False,
-        node_pool_taint_key: Optional[str] = None,
+        node_pool_taint_keys: Sequence[str] = (),
         node_pool_preference_weight: int = 100,
         *,
         max_timeout_seconds: int = 7200,
@@ -103,7 +104,7 @@ class KanikoImageBuilder(ImageBuilder):
     ):
         self._ttl_seconds_after_finished = ttl_seconds_after_finished
         self._insecure_registry = insecure_registry
-        self._node_pool_taint_key = node_pool_taint_key
+        self._node_pool_taint_keys = node_pool_taint_keys
         self._node_pool_preference_weight = node_pool_preference_weight
         self._max_timeout_seconds = max_timeout_seconds
         self._secret_manager_client = secret_manager_client
@@ -172,7 +173,7 @@ class KanikoImageBuilder(ImageBuilder):
             runtime_class_name=spec.runtime_class_name,
             resources=resources,
             insecure_registry=self._insecure_registry,
-            node_pool_taint_key=self._node_pool_taint_key,
+            node_pool_taint_keys=self._node_pool_taint_keys,
             node_pool_preference_weight=self._node_pool_preference_weight,
             secret_build_args=spec.secret_build_args,
             context=context,

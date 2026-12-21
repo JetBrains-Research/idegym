@@ -1,4 +1,4 @@
-from typing import Optional
+from collections.abc import Sequence
 
 from idegym.api.config import BuildConfig
 from idegym.api.image_build import BuildBackend
@@ -10,7 +10,7 @@ def build_image_builder(
     config: BuildConfig,
     *,
     insecure_registry: bool = False,
-    node_pool_taint_key: Optional[str] = None,
+    node_pool_taint_keys: Sequence[str] = (),
     node_pool_preference_weight: int = 100,
     ttl_seconds_after_finished: int = 300,
 ) -> ImageBuilder:
@@ -24,7 +24,7 @@ def build_image_builder(
         return KanikoImageBuilder(
             ttl_seconds_after_finished=ttl_seconds_after_finished,
             insecure_registry=insecure_registry,
-            node_pool_taint_key=node_pool_taint_key,
+            node_pool_taint_keys=node_pool_taint_keys,
             node_pool_preference_weight=node_pool_preference_weight,
             max_timeout_seconds=config.max_timeout_seconds,
         )

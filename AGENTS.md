@@ -122,7 +122,9 @@ pre-commit install
    for its variable name and `HYDRA_DEFAULTS` for its default, which is compared as an exact
    dict — a new field with no entry there fails the suite rather than being ignored. A
    `Duration` field is set from the environment as an ISO-8601 duration (`PT10M`) or a
-   `H:MM:SS` string; a bare number of seconds is rejected. See
+   `H:MM:SS` string; a bare number of seconds is rejected. A `list[...]` field also arrives as
+   text, and pydantic will not split it: without a `mode="before"` validator that does
+   (`NodePoolConfig.taint_keys` splits on commas), setting its variable fails the load. See
    `backend-utils/src/idegym/backend/utils/settings.py`.
 6. **Logging goes through structlog:**
    ```python

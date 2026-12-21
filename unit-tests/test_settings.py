@@ -74,7 +74,7 @@ HYDRA_DEFAULTS: dict[str, Any] = {
     "orchestrator.mcp.stateless_http": True,
     "orchestrator.node_pool.enabled": False,
     "orchestrator.node_pool.preference_weight": 100,
-    "orchestrator.node_pool.taint_key": "jetbrains.com/idegym",
+    "orchestrator.node_pool.taint_keys": ["jetbrains.com/idegym"],
     "orchestrator.pod_snapshot.completion_timeout": "0:02:00",
     "orchestrator.pod_snapshot.enabled": False,
     "orchestrator.pod_snapshot.poll_interval": "0:00:02",
@@ -181,7 +181,7 @@ ENVIRONMENT_VARIABLES: dict[str, list[str]] = {
     "orchestrator.mcp.stateless_http": ["IDEGYM_MCP_STATELESS_HTTP"],
     "orchestrator.node_pool.enabled": ["IDEGYM_NODE_POOL_ENABLED"],
     "orchestrator.node_pool.preference_weight": ["IDEGYM_NODE_POOL_PREFERENCE_WEIGHT"],
-    "orchestrator.node_pool.taint_key": ["IDEGYM_NODE_POOL_TAINT_KEY"],
+    "orchestrator.node_pool.taint_keys": ["IDEGYM_NODE_POOL_TAINT_KEYS", "IDEGYM_NODE_POOL_TAINT_KEY"],
     "orchestrator.pod_snapshot.completion_timeout": ["IDEGYM_POD_SNAPSHOT_COMPLETION_TIMEOUT"],
     "orchestrator.pod_snapshot.enabled": ["IDEGYM_POD_SNAPSHOT_ENABLED"],
     "orchestrator.pod_snapshot.poll_interval": ["IDEGYM_POD_SNAPSHOT_POLL_INTERVAL"],
@@ -240,6 +240,7 @@ LEGACY_SAMPLES = {
     "orchestrator.database.user": "app",
     "orchestrator.enable_fifo_server_reuse": "True",
     "orchestrator.host": "127.0.0.1",
+    "orchestrator.node_pool.taint_keys": "grazie,nvidia.com/gpu",
     "orchestrator.port": "9100",
     "orchestrator.resources.default_cpu_request": "2.5",
     "orchestrator.resources.default_ram_request": "3.5",
@@ -268,6 +269,11 @@ SAMPLES = {
     "IDEGYM_WATCHER_INACTIVE_TIMEOUT": ("watcher.inactive_timeout", "PT20M", Duration(minutes=20)),
     "IDEGYM_MCP_STATELESS_HTTP": ("orchestrator.mcp.stateless_http", "False", False),
     "IDEGYM_CLOUDBUILD_DISK_SIZE_GB": ("orchestrator.build.cloudbuild_gke.disk_size_gb", "200", 200),
+    "IDEGYM_NODE_POOL_TAINT_KEYS": (
+        "orchestrator.node_pool.taint_keys",
+        "jetbrains.com/idegym, nvidia.com/gpu",
+        ["jetbrains.com/idegym", "nvidia.com/gpu"],
+    ),
     "IDEGYM_SERVER_SHUTDOWN_DELAY": ("server.shutdown_delay", "PT45S", Duration(seconds=45)),
     "IDEGYM_PROJECT_PATH": ("project.path", "/tmp/proj", "/tmp/proj"),
 }
@@ -445,6 +451,37 @@ def test_otel_attributes_accept_both_json_and_the_chart_syntax(value: str):
     """The chart emits an unquoted flow mapping; operators reasonably write JSON. YAML takes both."""
     attributes = load_config(ALL_SECTIONS, source={"IDEGYM_OTEL_ATTRIBUTES": value}).otel.attributes
     assert list(attributes.values()) == ["prod"]
+
+
+def test_a_single_legacy_taint_key_reads_as_a_one_element_list():
+    """The pre-list variable held one key; a deployment still setting it keeps the same toleration."""
+    config = load_config(ALL_SECTIONS, source={"IDEGYM_NODE_POOL_TAINT_KEY": "jetbrains.com/idegym"})
+    assert config.orchestrator.node_pool.taint_keys == ["jetbrains.com/idegym"]
+
+
+@mark.parametrize(
+    ("value", "message"),
+    [
+        param("", "at least 1 character", id="empty"),
+        param("   ", "at least 1 character", id="whitespace"),
+        param("grazie,", "at least 1 character", id="trailing-comma"),
+        param("grazie,,nvidia.com/gpu", "at least 1 character", id="empty-item"),
+        param("grazie=true", "should match pattern", id="key-value-pair"),
+        param("grazie:NoSchedule", "should match pattern", id="key-with-effect"),
+        param("[grazie]", "should match pattern", id="json-list"),
+        param("grazie, grazie", "must be unique", id="duplicate"),
+    ],
+)
+@mark.parametrize("variable", ["IDEGYM_NODE_POOL_TAINT_KEYS", "IDEGYM_NODE_POOL_TAINT_KEY"])
+def test_malformed_taint_keys_fail_at_load(variable: str, value: str, message: str):
+    """A blank or mistyped key must stop the service, not silently drop a toleration."""
+    with raises(ValidationError, match=message):
+        load_config(ORCHESTRATOR_SECTIONS, source={variable: value})
+
+
+def test_an_empty_taint_key_list_is_rejected():
+    with raises(ValidationError, match="at least 1 item"):
+        Config(orchestrator={"node_pool": {"taint_keys": []}})
 
 
 def test_otel_attributes_accept_a_mapping_directly():

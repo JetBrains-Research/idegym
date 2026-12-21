@@ -76,6 +76,30 @@ value: {{ . | quote }}
 {{- end -}}
 
 {{/*
+The node-pool taint keys as the comma-separated text IDEGYM_NODE_POOL_TAINT_KEYS is read in.
+An empty list or a blank key fails the render instead of shipping pods that refuse to start.
+A legacy IDEGYM_NODE_POOL_TAINT_KEY in extraEnv fails it too: IDEGYM_NODE_POOL_TAINT_KEYS
+outranks it, so the override would be silently ignored.
+*/}}
+{{- define "idegym.nodePool.taintKeys" -}}
+{{- $keys := .Values.nodePool.taintKeys -}}
+{{- range concat (.Values.deployment.extraEnv | default list) (.Values.watcher.extraEnv | default list) -}}
+{{- if eq .name "IDEGYM_NODE_POOL_TAINT_KEY" -}}
+{{- fail "IDEGYM_NODE_POOL_TAINT_KEY in extraEnv is ignored; set nodePool.taintKeys instead" -}}
+{{- end -}}
+{{- end -}}
+{{- if not (and (kindIs "slice" $keys) $keys) -}}
+{{- fail "nodePool.taintKeys must be a non-empty list of taint keys" -}}
+{{- end -}}
+{{- range $keys -}}
+{{- if not (trim (toString .)) -}}
+{{- fail "nodePool.taintKeys must not contain a blank key" -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $keys -}}
+{{- end -}}
+
+{{/*
 Fully qualified name of the watcher service
 */}}
 {{- define "idegym.watcher.fullname" -}}

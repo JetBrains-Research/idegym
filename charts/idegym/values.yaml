@@ -181,6 +181,14 @@ podSnapshot:
       groupRetentionPolicy:
         maxSnapshotCountPerGroup: 5
 
+# Dedicated node pool for the pods the orchestrator creates (sandbox servers, Kaniko builds,
+# node holders). Each pod tolerates every key's NoSchedule taint, and prefers nodes labelled with
+# the first key. The orchestrator and watcher pods are placed by deployment/watcher affinity and
+# tolerations above, not by this list.
+nodePool:
+  taintKeys:
+    - jetbrains.com/idegym
+
 postgresql:
   enabled: true
   fullnameOverride: postgres

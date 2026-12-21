@@ -47,6 +47,36 @@ async def test_spin_up_reports_success_without_readiness_wait(mocker):
     wait_for_pods_ready.assert_not_awaited()
 
 
+async def test_node_holders_tolerate_every_node_pool_taint(mocker):
+    apps = _patch_clients(mocker)
+    mocker.patch.object(nh, "wait_for_pods_ready", mocker.AsyncMock())
+
+    await nh.spin_up_or_update_nodes_for_client(
+        client_name="c", nodes_count=2, namespace="ns", node_pool_taint_keys=["grazie", "nvidia.com/gpu"]
+    )
+
+    pod = apps.create_namespaced_deployment.call_args.kwargs["body"].spec.template.spec
+    assert [(t.key, t.operator, t.effect) for t in pod.tolerations] == [
+        ("grazie", "Exists", "NoSchedule"),
+        ("nvidia.com/gpu", "Exists", "NoSchedule"),
+    ]
+    terms = pod.affinity.node_affinity.preferred_during_scheduling_ignored_during_execution
+    assert [[e.key for e in term.preference.match_expressions] for term in terms] == [["grazie"]]
+    # The node-pool preference is added beside the spreading rule, not instead of it.
+    assert pod.affinity.pod_anti_affinity is not None
+
+
+async def test_node_holders_without_node_pool_set_no_toleration(mocker):
+    apps = _patch_clients(mocker)
+    mocker.patch.object(nh, "wait_for_pods_ready", mocker.AsyncMock())
+
+    await nh.spin_up_or_update_nodes_for_client(client_name="c", nodes_count=1, namespace="ns")
+
+    pod = apps.create_namespaced_deployment.call_args.kwargs["body"].spec.template.spec
+    assert pod.tolerations is None
+    assert pod.affinity.node_affinity is None
+
+
 async def test_spin_up_reports_success_when_no_nodes_requested(mocker):
     assert await nh.spin_up_or_update_nodes_for_client(client_name="c", nodes_count=0, namespace="ns") is True
 
