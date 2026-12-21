@@ -121,6 +121,7 @@ Start a new IdeGYM server (or reuse a finished one). Always async.
 |----------|-------------|---------|
 | Accepted | `202 Accepted` | `StartServerResponse` with `operation_id` |
 | Client not found | `404 Not Found` | `detail: "Client with ID {id} not found"` |
+| `idempotency_key` already used for a different request | `409 Conflict` | `detail: "Idempotency key '...' was already used for a different request by operation N; use a new key for a new request"` |
 | Resource limit exceeded | `429 Too Many Requests` | `detail: "Resource limit exceeded..."` |
 | FIFO queue blocked | `429 Too Many Requests` | `detail: "Server reuse blocked due to pending START_SERVER operations..."` |
 | Internal error | `500 Internal Server Error` | JSON `detail` |
@@ -460,6 +461,7 @@ Reward endpoints always return `200 OK`. Success or failure of the underlying op
 | `400 Bad Request` | Invalid request or bad path | Path not a directory/file, bad workspace path, non-empty dir delete, bad bash `cwd`/`user` |
 | `403 Forbidden` | Access denied | Path escapes workspace, `PermissionError`, deleting workspace root |
 | `404 Not Found` | Resource missing | Client/server/operation/job not found, path not found |
+| `409 Conflict` | Idempotency key reused with a different body | `POST /api/idegym-servers` |
 | `410 Gone` | Server no longer available | Server status is terminal (stopped/crashed/killed/etc.) |
 | `429 Too Many Requests` | Resource limit exceeded | Resource quota full, FIFO queue blocked |
 | `499` (non-standard) | Client closed connection | Stored in `result.status_code` of cancelled async operations |

@@ -22,6 +22,7 @@ const sidebars: SidebarsConfig = {
       link: {type: 'doc', id: 'architecture/index'},
       items: [
         'architecture/orchestrator',
+        'architecture/operations',
         'architecture/image-builder',
         'architecture/server',
         'architecture/client',
