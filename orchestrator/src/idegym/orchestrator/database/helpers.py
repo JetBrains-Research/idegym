@@ -8,8 +8,10 @@ from fastapi import HTTPException, status
 from idegym.api.orchestrator.clients import AvailabilityStatus
 from idegym.api.orchestrator.operations import AsyncOperationStatus, AsyncOperationType
 from idegym.api.orchestrator.servers import AliveServerInfo, ErrorResponse, StartServerRequest
+from idegym.orchestrator.database.claims import WORKER_ID, LeaseLostError, current_claim
 from idegym.orchestrator.database.database import (
     check_resources_and_save_server,
+    defer_operation,
     extend_idegym_server_keepalive,
     find_matching_finished_server,
     find_snapshot_by_request_hash,
@@ -41,7 +43,8 @@ from idegym.orchestrator.database.database import (
     update_idegym_server_owner,
     update_snapshot_job,
 )
-from idegym.orchestrator.database.models import Client
+from idegym.orchestrator.database.models import Client, current_time_millis
+from idegym.orchestrator.operation_queue import new_lease
 from idegym.utils.logging import get_logger
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -176,7 +179,9 @@ async def check_resources_and_save_server_in_db(
     run_as_root: bool = False,
     snapshot_id: Optional[str] = None,
     max_restarts: int = 0,
+    async_operation_id: Optional[int] = None,
 ):
+    lease_owner, attempt = _claim_on(async_operation_id)
     server = await check_resources_and_save_server(
         db=db,
         client_id=client_id,
@@ -192,6 +197,9 @@ async def check_resources_and_save_server_in_db(
         run_as_root=run_as_root,
         snapshot_id=snapshot_id,
         max_restarts=max_restarts,
+        async_operation_id=async_operation_id,
+        lease_owner=lease_owner,
+        attempt=attempt,
     )
     if not server:
         raise HTTPException(
@@ -267,8 +275,18 @@ async def settle_server_deletion(db: AsyncSession, server_id: int):
 
 
 @with_db_session
-async def update_server_owner(db: AsyncSession, server_id: int, client_id: UUID):
-    await update_idegym_server_owner(db=db, server_id=server_id, client_id=client_id)
+async def update_server_owner(
+    db: AsyncSession, server_id: int, client_id: UUID, async_operation_id: Optional[int] = None
+):
+    lease_owner, attempt = _claim_on(async_operation_id)
+    await update_idegym_server_owner(
+        db=db,
+        server_id=server_id,
+        client_id=client_id,
+        async_operation_id=async_operation_id,
+        lease_owner=lease_owner,
+        attempt=attempt,
+    )
     logger.info(f"Updated IdeGYM server with ID {server_id} owner to {client_id}")
 
 
@@ -284,9 +302,19 @@ async def create_async_operation(
     client_id: Optional[UUID] = None,
     server_id: Optional[int] = None,
     request: Optional[Any] = None,
+    deadline_ms: Optional[int] = None,
 ):
+    """Create the operation already claimed by this process; ``deadline_ms`` is as for ``new_lease``."""
+    lease_expires_at, deadline_at = new_lease(deadline_ms)
     operation = await save_async_operation(
-        db=db, async_operation_type=async_operation_type, client_id=client_id, server_id=server_id, request=request
+        db=db,
+        async_operation_type=async_operation_type,
+        client_id=client_id,
+        server_id=server_id,
+        request=request,
+        lease_owner=WORKER_ID,
+        lease_expires_at=lease_expires_at,
+        deadline_at=deadline_at,
     )
     return operation.id
 
@@ -299,6 +327,7 @@ async def create_async_operation_once(
     request: BaseModel,
     idempotency_key: str,
     server_id: Optional[int] = None,
+    deadline_ms: Optional[int] = None,
 ) -> tuple[int, bool]:
     """Create the operation unless the client already created one under ``idempotency_key``.
 
@@ -307,6 +336,7 @@ async def create_async_operation_once(
     of handing back an operation that does something else.
     """
     request_hash = _hash_request_body(request)
+    lease_expires_at, deadline_at = new_lease(deadline_ms)
     operation, created = await save_async_operation_once(
         db=db,
         async_operation_type=async_operation_type,
@@ -315,6 +345,9 @@ async def create_async_operation_once(
         request_hash=request_hash,
         server_id=server_id,
         request=request,
+        lease_owner=WORKER_ID,
+        lease_expires_at=lease_expires_at,
+        deadline_at=deadline_at,
     )
     if not created and (operation.request_type != str(async_operation_type) or operation.request_hash != request_hash):
         raise HTTPException(
@@ -341,8 +374,8 @@ async def update_operation_status(
     orchestrator_pod: Optional[str] = None,
     result: Optional[Any] = None,
 ):
-    await update_async_operation(
-        db=db,
+    await _update_operation(
+        db,
         async_operation_id=async_operation_id,
         async_operation_status=async_operation_status,
         orchestrator_pod=orchestrator_pod,
@@ -358,12 +391,81 @@ async def update_operation_with_error(
     body: str,
     async_operation_status: AsyncOperationStatus = AsyncOperationStatus.FAILED,
 ):
-    await update_async_operation(
-        db=db,
+    await _update_operation(
+        db,
         async_operation_id=async_operation_id,
         async_operation_status=async_operation_status,
         result=ErrorResponse(status_code=status_code, body=body),
     )
+
+
+async def _update_operation(
+    db: AsyncSession,
+    async_operation_id: int,
+    async_operation_status: str,
+    orchestrator_pod: Optional[str] = None,
+    result: Optional[Any] = None,
+) -> None:
+    """Write an operation's status, fenced on the claim the calling task runs it under, if any.
+
+    Outside a claim the write is unconditional, as before leases. Under one, a write the claim no
+    longer holds raises :class:`LeaseLostError` so the task stops, except CANCELLED, which is dropped.
+    """
+    claim = current_claim.get()
+    if claim is None or claim.operation_id != async_operation_id:
+        await update_async_operation(
+            db=db,
+            async_operation_id=async_operation_id,
+            async_operation_status=async_operation_status,
+            orchestrator_pod=orchestrator_pod,
+            result=result,
+        )
+        return
+
+    cancelled = async_operation_status == AsyncOperationStatus.CANCELLED
+    if cancelled and claim.replayable:
+        # A claimed operation is cancelled only when its process shuts down or lost the lease. Hand it
+        # over instead of ending it, so another process resumes it without waiting for the lease.
+        released = await defer_operation(
+            db,
+            claim.operation_id,
+            claim.owner,
+            claim.attempt,
+            retry_at=current_time_millis(),
+            error=f"Interrupted when orchestrator process {claim.owner} stopped",
+        )
+        if not released:
+            logger.info(
+                "Dropped the cancellation of an operation another process holds", operation_id=claim.operation_id
+            )
+        return
+
+    updated = await update_async_operation(
+        db=db,
+        async_operation_id=async_operation_id,
+        async_operation_status=async_operation_status,
+        orchestrator_pod=orchestrator_pod,
+        result=result,
+        lease_owner=claim.owner,
+        attempt=claim.attempt,
+    )
+    if updated is not None:
+        return
+    if cancelled:
+        logger.info("Dropped the cancellation of an operation another process holds", operation_id=claim.operation_id)
+        return
+    raise LeaseLostError(
+        f"Operation {claim.operation_id} is no longer held by {claim.owner} at attempt {claim.attempt}; "
+        f"not setting it {async_operation_status}"
+    )
+
+
+def _claim_on(async_operation_id: Optional[int]) -> tuple[Optional[str], Optional[int]]:
+    """The ``(lease_owner, attempt)`` to fence a write linked to ``async_operation_id`` on, if the task holds it."""
+    claim = current_claim.get()
+    if async_operation_id is None or claim is None or claim.operation_id != async_operation_id:
+        return None, None
+    return claim.owner, claim.attempt
 
 
 @with_db_session

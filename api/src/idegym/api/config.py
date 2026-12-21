@@ -603,6 +603,48 @@ class WatcherConfig(ConfigModel):
     )
 
 
+class OperationQueueConfig(ConfigModel):
+    """How async operations are leased, so another orchestrator process takes over those of one that died."""
+
+    env_segment = "OPERATIONS"
+
+    lease_ttl: Duration = Field(
+        description="How long a claim on an operation holds without renewal. An operation whose process died "
+        "waits up to this long before another process resumes it or fails it.",
+        gt=Duration(0),
+        default=Duration(seconds=60),
+    )
+    poll_interval: Duration = Field(
+        description="Interval between lease renewals and between claims of expired operations; at most half "
+        "of lease_ttl, so one late renewal does not lose a lease",
+        gt=Duration(0),
+        default=Duration(seconds=15),
+    )
+    max_attempts: int = Field(
+        description="Most times one operation is run, the first included, before it fails", ge=1, default=3
+    )
+    retry_backoff: Duration = Field(
+        description="Wait before an operation that failed transiently is run again, doubled on every further retry",
+        ge=Duration(0),
+        default=Duration(seconds=10),
+    )
+    deadline: Duration = Field(
+        description="How long after it is accepted an operation may still be resumed or retried. A server start "
+        "or restart gets at least its own wait timeout.",
+        gt=Duration(0),
+        default=Duration(minutes=30),
+    )
+    reclaim_batch_size: int = Field(description="Most expired operations one process claims per poll", ge=1, default=20)
+
+    @model_validator(mode="after")
+    def validate_poll_interval(self):
+        if self.poll_interval * 2 > self.lease_ttl:
+            raise ValueError(
+                f"poll_interval ({self.poll_interval}) must be at most half of lease_ttl ({self.lease_ttl})"
+            )
+        return self
+
+
 class OrchestratorConfig(ConfigModel):
     model_config = ConfigDict(**ConfigModel.model_config, validate_default=True)
 
@@ -635,6 +677,7 @@ class OrchestratorConfig(ConfigModel):
     connection_limits: ConnectionLimitsConfig = Field(default_factory=ConnectionLimitsConfig)
     pod_snapshot: PodSnapshotConfig = Field(default_factory=PodSnapshotConfig)
     dashboard: DashboardConfig = Field(default_factory=DashboardConfig)
+    operations: OperationQueueConfig = Field(default_factory=OperationQueueConfig)
     enable_fifo_server_reuse: bool = env(
         legacy=["IDEGYM_ENABLE_FIFO_SERVER_REUSE"],
         description="Enable FIFO queue for server reuse to ensure fair provisioning",

@@ -17,6 +17,7 @@ from idegym.backend.utils.starlette.middleware import AsyncioTaskContextMiddlewa
 from idegym.orchestrator.config import load_config
 from idegym.orchestrator.database.database import init_db
 from idegym.orchestrator.mcp import create_mcp_server
+from idegym.orchestrator.operation_queue import run_operation_queue, stop_operation_queue
 from idegym.orchestrator.router import (
     async_operation,
     build_images,
@@ -81,6 +82,8 @@ async def lifespan(app: FastAPI):
         ),
     )
 
+    operation_queue_task = create_task(name="idegym-operation-queue", coro=run_operation_queue(config))
+
     async with AsyncClient(
         timeout=Timeout(
             timeout=config.orchestrator.client_request_timeout,
@@ -97,6 +100,10 @@ async def lifespan(app: FastAPI):
         logger.info("HTTP client initialized!")
         app.state.http_client = http_client
         yield
+        # Before the HTTP client closes: the cancelled operations still record their hand-over.
+        operation_queue_task.cancel()
+        await gather(operation_queue_task, return_exceptions=True)
+        await stop_operation_queue()
         logger.info("Closing HTTP client...")
     logger.info("HTTP client closed!")
 

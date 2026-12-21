@@ -31,7 +31,17 @@ class _Operations:
         self.unkeyed = 0
 
     async def save_once(
-        self, db, async_operation_type, client_id, idempotency_key, request_hash, server_id=None, request=None
+        self,
+        db,
+        async_operation_type,
+        client_id,
+        idempotency_key,
+        request_hash,
+        server_id=None,
+        request=None,
+        lease_owner=None,
+        lease_expires_at=None,
+        deadline_at=None,
     ):
         key = (client_id, idempotency_key)
         if key in self.rows:
@@ -41,7 +51,17 @@ class _Operations:
         )
         return self.rows[key], True
 
-    async def save(self, db, async_operation_type, client_id=None, server_id=None, request=None):
+    async def save(
+        self,
+        db,
+        async_operation_type,
+        client_id=None,
+        server_id=None,
+        request=None,
+        lease_owner=None,
+        lease_expires_at=None,
+        deadline_at=None,
+    ):
         self.unkeyed += 1
         return SimpleNamespace(id=len(self.rows) + self.unkeyed)
 
