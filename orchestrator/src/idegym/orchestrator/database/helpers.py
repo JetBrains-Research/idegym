@@ -1,3 +1,5 @@
+import hashlib
+import json
 from functools import wraps
 from typing import Any, Optional
 from uuid import UUID
@@ -27,6 +29,7 @@ from idegym.orchestrator.database.database import (
     need_to_release_nodes,
     need_to_spin_up_nodes,
     save_async_operation,
+    save_async_operation_once,
     save_snapshot,
     save_snapshot_job,
     save_snapshot_prepare_batch,
@@ -40,6 +43,7 @@ from idegym.orchestrator.database.database import (
 )
 from idegym.orchestrator.database.models import Client
 from idegym.utils.logging import get_logger
+from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -285,6 +289,48 @@ async def create_async_operation(
         db=db, async_operation_type=async_operation_type, client_id=client_id, server_id=server_id, request=request
     )
     return operation.id
+
+
+@with_db_session
+async def create_async_operation_once(
+    db: AsyncSession,
+    async_operation_type: AsyncOperationType,
+    client_id: UUID,
+    request: BaseModel,
+    idempotency_key: str,
+    server_id: Optional[int] = None,
+) -> tuple[int, bool]:
+    """Create the operation unless the client already created one under ``idempotency_key``.
+
+    Returns the operation id and whether this call created it. A key reused for another operation
+    type or another request body is a client bug, not a retry, so it is answered with 409 instead
+    of handing back an operation that does something else.
+    """
+    request_hash = _hash_request_body(request)
+    operation, created = await save_async_operation_once(
+        db=db,
+        async_operation_type=async_operation_type,
+        client_id=client_id,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+        server_id=server_id,
+        request=request,
+    )
+    if not created and (operation.request_type != str(async_operation_type) or operation.request_hash != request_hash):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Idempotency key {idempotency_key!r} was already used for a different request "
+                f"by operation {operation.id}; use a new key for a new request"
+            ),
+        )
+    return operation.id, created
+
+
+def _hash_request_body(request: BaseModel) -> str:
+    # Sorted keys, so a retry that sends the same labels in another order still matches.
+    body = request.model_dump(mode="json", exclude={"idempotency_key"})
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
 @with_db_session
