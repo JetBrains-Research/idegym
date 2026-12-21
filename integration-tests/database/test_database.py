@@ -68,7 +68,7 @@ from idegym.orchestrator.database.database import (
 )
 from idegym.orchestrator.database.models import AsyncOperation, Client, IdeGYMServer, ResourceLimitRule
 from idegym.orchestrator.router import server as server_router
-from sqlalchemy import event, func, select, text
+from sqlalchemy import delete, event, func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 pytestmark = pytest.mark.integration
@@ -928,6 +928,36 @@ async def test_save_async_operation_once_waits_for_an_uncommitted_insert_of_the_
 
     assert created is not first_commits
     assert (operation.id == first_id) is first_commits
+    assert await _operation_count(db) == 1
+
+
+async def test_save_async_operation_once_retries_when_the_conflicting_row_is_deleted_before_the_select(
+    db: AsyncSession, mocker
+):
+    """Retention can delete the conflicting row between the INSERT and the SELECT; the next INSERT then creates it."""
+    client = await _make_client(db)
+    first, _ = await save_async_operation_once(db, AsyncOperationType.START_SERVER, client.id, "retry-1", "hash")
+    real_execute = db.execute
+    deleted = False
+
+    async def execute(statement, *args, **kwargs):
+        nonlocal deleted
+        result = await real_execute(statement, *args, **kwargs)
+        # Delete right after the conflicting INSERT, before the SELECT of the existing row.
+        if not deleted:
+            deleted = True
+            await real_execute(delete(AsyncOperation).where(AsyncOperation.id == first.id))
+        return result
+
+    mocker.patch.object(db, "execute", side_effect=execute)
+
+    operation, created = await save_async_operation_once(
+        db, AsyncOperationType.START_SERVER, client.id, "retry-1", "hash"
+    )
+
+    assert deleted
+    assert created is True
+    assert operation.id != first.id
     assert await _operation_count(db) == 1
 
 
