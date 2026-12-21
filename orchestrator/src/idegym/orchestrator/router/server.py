@@ -607,13 +607,15 @@ async def _task_start_server(
         message = f"Error creating IdeGYM server for client ID {request.client_id} with tag {request.image_tag}"
         logger.exception(message)
 
-        deleted = await clean_kubernetes(request.namespace, server_generated_name)
-
+        # The first fenced write: a superseded attempt raises LeaseLostError here, before it can delete
+        # the objects the new holder adopted.
         await update_operation_with_error(
             async_operation_id=async_operation_id,
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             body=format_error(message=message, exception=e),
         )
+
+        deleted = await clean_kubernetes(request.namespace, server_generated_name)
 
         # TODO: this update_server_status call may itself raise; investigate
         if server_id:
