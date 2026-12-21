@@ -25,8 +25,9 @@ def _spec(**kwargs) -> ImageBuildSpec:
 def builder():
     mock = AsyncMock()
     mock.submit_build.return_value = BuildHandle(name="job-xyz")
-    # monitor_timeout is a sync method; keep it sync so it is not awaited.
+    # monitor_timeout and validate_spec are sync methods; keep them sync so they are not awaited.
     mock.monitor_timeout = MagicMock(return_value=2400.0)
+    mock.validate_spec = MagicMock(return_value=None)
     return mock
 
 

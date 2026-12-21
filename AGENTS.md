@@ -387,10 +387,18 @@ caller's images quietly change.
   never as `ENV` (an `ENV` persists in the image layer).
 - There are **two** mechanisms and they are not interchangeable: `secret_build_args` (the above —
   names resolved from the orchestrator's own environment) and `ImageBuildSpec.secrets`
-  (caller-supplied Secret Manager resource names). The second is read from a *mount* on
-  `cloudbuild_gke` and from a build arg on `kaniko`, so the two backends need **different
-  Dockerfiles** and the Kaniko form exposes the value in the image history. Before touching either,
-  read [build secrets across backends](website/docs/reference/image_builder.md).
+  (caller-supplied Secret Manager resource names). The second is a BuildKit *mount* on
+  `cloudbuild_gke` and is **refused** on `kaniko`, which has no secret mount: a build arg would put
+  the value in the Job spec and the image history while the field promised a secret. The project
+  download token and `secret_build_args` stay accepted on `kaniko` as single `--build-arg`s (never
+  in the Job env or ConfigMap), with a warning naming them. Before touching any of this, read
+  [build secrets across backends](website/docs/reference/image_builder.md).
+- A backend refusal is an `UnsupportedBuildSpecError` raised from `ImageBuilder.validate_spec`,
+  which the orchestrator runs on **every** image of a request before submitting any — so the
+  request fails whole, as a `400`, with no Job left behind. A new backend check belongs there too.
+- Error paths must not echo a request's credentials: `handle_general_exceptions` logs and returns
+  the endpoint's model kwargs, minus fields declared `repr=False`. A request field that can carry a
+  credential (`BuildFromYamlRequest.yaml_content`) is `repr=False` for that reason.
 - A model field that names a secret holds a *reference*, never a value. `secrets` enforces the
   Secret Manager resource-name shape for this reason: the spec is serialized into a build request
   and a job record.

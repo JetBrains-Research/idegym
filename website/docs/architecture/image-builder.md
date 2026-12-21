@@ -185,7 +185,7 @@ the `job_statuses` table, and poll to completion. The backend is selected via co
 
 - **Kaniko** (default) — an in-cluster Job that builds from `dockerfile_content` (mounted
   as a ConfigMap) and pushes to the registry; download ARGs (project URL, auth token) are
-  passed as `--build-arg` values. Kaniko accepts a **single** `--context`, which is why a
+  passed as `--build-arg` values, so a project token is readable from the Job spec. Kaniko accepts a **single** `--context`, which is why a
   caller-supplied `context_uri` and the git checkout that resolves plugin `context_files`
   cannot be combined here. When a spec carries `context_files` and no `context_uri`, the Job's
   context is a **git checkout of the idegym repo** at the orchestrator's version, so those
@@ -200,8 +200,10 @@ the `job_statuses` table, and poll to completion. The backend is selected via co
 Capability differences are **validated up front and reported as errors**, never discovered from a
 build log. The ones that matter: BuildKit-only Dockerfile syntax (heredocs, `RUN --mount`) is Cloud
 Build only; `machine_type` / `disk_size_gb` are Cloud Build only, since a Kaniko build is sized by
-the per-image `resources` field; and `secrets` become real secret mounts on Cloud Build but
-`--build-arg` values on Kaniko, which **exposes them in the image history**.
+the per-image `resources` field; and `secrets` are Cloud Build only. Kaniko has no secret mount, so
+it **refuses** `secrets` rather than pass them as `--build-arg` values, and a request carrying them
+fails before any Job is created. Private projects therefore belong on Cloud Build, the one backend
+that keeps their download token out of the build's records.
 
 > **Kaniko + `set -u` gotcha:** ARGs without a `--build-arg` value are **unset** (not
 > empty). IdeGYM's `RUN set -eux;` uses `set -u`, so optional ARGs are referenced as

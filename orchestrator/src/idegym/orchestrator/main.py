@@ -3,7 +3,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastmcp.utilities.lifespan import combine_lifespans
 from httpx import AsyncClient, Limits, Timeout
@@ -104,11 +107,18 @@ async def lifespan(app: FastAPI):
     await gather(coroutine_dump_task)
 
 
+async def handle_request_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    """Answer 422 without echoing each error's ``input``: a build request's input is its YAML, which may hold a token."""
+    errors = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+
 def create_app() -> FastAPI:
     config = load_config()
     configure_process(config=config)
 
     app = FastAPI(title="IdeGYM Orchestrator")
+    app.add_exception_handler(RequestValidationError, handle_request_validation_error)
     mcp = create_mcp_server(
         config=config,
         get_http_client=lambda: app.state.http_client,

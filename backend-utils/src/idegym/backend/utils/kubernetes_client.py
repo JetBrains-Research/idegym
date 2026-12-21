@@ -1043,6 +1043,24 @@ async def restart_pods(
         raise
 
 
+def kaniko_credential_build_args(
+    request: Optional[DownloadRequest], secret_build_args: Optional[list[str]]
+) -> dict[str, str]:
+    """Return the credentials a Kaniko build passes as ``--build-arg``, by name.
+
+    The project download token (``IDEGYM_AUTH_TOKEN``) and each ``secret_build_args`` name that is
+    set in the orchestrator's environment. Only the names of the result are safe to log.
+    """
+    credentials: dict[str, str] = {}
+    if request is not None and request.auth.token is not None:
+        credentials["IDEGYM_AUTH_TOKEN"] = request.auth.token
+    for arg_name in secret_build_args or []:
+        arg_value = env.get(arg_name)
+        if arg_value:
+            credentials[arg_name] = arg_value
+    return credentials
+
+
 async def build_and_push_image_with_kaniko(
     tag: str,
     service_version: str,
@@ -1058,15 +1076,14 @@ async def build_and_push_image_with_kaniko(
     node_pool_preference_weight: int = 100,
     secret_build_args: Optional[list[str]] = None,
     context: Optional[str] = None,
-    build_args: Optional[dict[str, str]] = None,
 ) -> str:
     """
     Build a Docker image using Kaniko in a Kubernetes Job and push it to a registry.
 
     The Dockerfile is delivered via a ConfigMap mounted at /workspace. When `request` is
-    provided, the archive URL and auth credentials are passed as both build args and
-    container env vars. The ConfigMap and a PodDisruptionBudget are created as children of
-    the Job (owner references) so they are garbage-collected automatically.
+    provided, the archive URL and auth credentials are passed as build args. The ConfigMap and
+    a PodDisruptionBudget are created as children of the Job (owner references) so they are
+    garbage-collected automatically.
 
     `context` is the Kaniko build context. It defaults to `dir:///workspace` (only the mounted
     Dockerfile), which is all a download/inline-based build needs. Images whose Dockerfile
@@ -1076,9 +1093,11 @@ async def build_and_push_image_with_kaniko(
     every case Kaniko still reads the generated Dockerfile from the absolute `/workspace/Dockerfile`
     mount, so the `COPY` paths resolve against whatever the context turns out to be.
 
-    `build_args` carries already-resolved ARG values, which is how the Kaniko backend passes
-    Secret Manager-backed secrets, having no `--mount=type=secret`. Those values are visible in the
-    Job spec and recorded in the image history.
+    Kaniko has no `--mount=type=secret`, so the two credentials it accepts -- the project download
+    token and plugin `secret_build_args` -- are `--build-arg`s, visible to anyone who can read the
+    Job. Each appears there once: never in the ConfigMap, and never in the container env, which
+    Kaniko does not pass to `RUN` steps anyway. Caller `secrets` never reach this function;
+    `validate_kaniko_spec` refuses them.
 
     When `insecure_registry` is True the regcred secret volume is omitted and --insecure is
     passed to Kaniko, which allows pushing to plain-HTTP registries (e.g. in-cluster registries
@@ -1102,23 +1121,11 @@ async def build_and_push_image_with_kaniko(
         )
         if request.auth.type is not None:
             args.append(f"--build-arg=IDEGYM_AUTH_TYPE={request.auth.type}")
-        if request.auth.token is not None:
-            args.append(f"--build-arg=IDEGYM_AUTH_TOKEN={request.auth.token}")
 
-    # Forward build-time secrets (e.g. private-plugin tokens) from the orchestrator's
-    # environment as Kaniko build args. Only the names travel in the spec; values are
-    # resolved here so they never reach the ConfigMap-mounted Dockerfile or an image layer.
-    # Not added to the container env — Kaniko substitutes ARGs from --build-arg, so a second
-    # copy would only widen the plaintext footprint in the Job spec. A distinct loop
-    # variable avoids clobbering the ``name`` used below for the Job/ConfigMap/PDB names.
-    for arg_name in secret_build_args or []:
-        arg_value = env.get(arg_name)
-        if arg_value:
-            args.append(f"--build-arg={arg_name}={arg_value}")
-
-    # Caller-supplied ARG values, plus any secrets the backend had to degrade to build args. Names
-    # are validated on the spec, so neither can inject extra arguments.
-    for arg_name, arg_value in (build_args or {}).items():
+    # Credentials travel as build args only: not in the ConfigMap-mounted Dockerfile, not in an image
+    # layer, and not in the container env (Kaniko substitutes ARGs from --build-arg, so a second copy
+    # would only widen the plaintext footprint in the Job spec).
+    for arg_name, arg_value in kaniko_credential_build_args(request, secret_build_args).items():
         args.append(f"--build-arg={arg_name}={arg_value}")
 
     if insecure_registry:
@@ -1156,6 +1163,8 @@ async def build_and_push_image_with_kaniko(
         },
     )
 
+    # No IDEGYM_AUTH_TOKEN here: Kaniko reads ARGs from --build-arg only, so a copy in the env
+    # would be a second plaintext copy of the token in the Job spec, used by nothing.
     container_env = [V1EnvVar(name="IDEGYM_VERSION", value=service_version)]
     if request is not None:
         container_env.extend(
@@ -1163,7 +1172,6 @@ async def build_and_push_image_with_kaniko(
                 V1EnvVar(name="IDEGYM_PROJECT_ARCHIVE_URL", value=request.descriptor.url),
                 V1EnvVar(name="IDEGYM_PROJECT_ARCHIVE_PATH", value=request.descriptor.name),
                 V1EnvVar(name="IDEGYM_AUTH_TYPE", value=request.auth.type),
-                V1EnvVar(name="IDEGYM_AUTH_TOKEN", value=request.auth.token),
             ]
         )
 

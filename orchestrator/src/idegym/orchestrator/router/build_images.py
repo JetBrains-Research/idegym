@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, status
 from idegym.api.config import Config
+from idegym.api.exceptions import UnsupportedBuildSpecError
 from idegym.api.orchestrator.build import BuildFromYamlRequest, BuildFromYamlResponse
 from idegym.api.orchestrator.jobs import JobStatusResponse
 from idegym.backend.utils.image_builder import build_image_builder
@@ -42,7 +43,11 @@ async def build_and_push_with_config(request: BuildFromYamlRequest, config: Conf
             namespace=request.namespace,
             allowed_registry_prefixes=config.orchestrator.build.allowed_registry_prefixes,
         )
-        job_names = await build_service.build_and_push_images(path=Path(yaml_path))
+        try:
+            job_names = await build_service.build_and_push_images(path=Path(yaml_path))
+        except UnsupportedBuildSpecError as e:
+            # The caller's to fix, and the message says how. Raised before anything was submitted.
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
 
         logger.info(f"Successfully started: {job_names}")
         return BuildFromYamlResponse(job_names=job_names)

@@ -293,12 +293,13 @@ Poll the status of an async operation.
 
 ### Build Images — `POST /api/build-push-images`
 
-Start Kaniko image build jobs from a YAML spec.
+Start image build jobs from a YAML spec on the configured build backend.
 
 | Scenario | HTTP Status | Details |
 |----------|-------------|---------|
 | Jobs started | `200 OK` | `BuildFromYamlResponse` with `job_names: list[str]` |
-| Internal error | `500 Internal Server Error` | JSON `detail` |
+| A definition the backend cannot build (e.g. `secrets` on `kaniko`) | `400 Bad Request` | `detail` names the problem and the backend or change that fixes it; no job in the request was started |
+| Internal error | `500 Internal Server Error` | JSON `detail`; the submitted YAML is not echoed |
 
 > Note: This endpoint does **not** use the async operation pattern. Job status must be polled separately via `GET /api/jobs/status/{job_name}`.
 

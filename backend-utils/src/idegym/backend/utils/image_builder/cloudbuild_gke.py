@@ -10,6 +10,7 @@ from shlex import quote
 from typing import Any, Optional, TypeVar
 from urllib.parse import quote as url_quote
 
+from idegym.api.exceptions import UnsupportedBuildSpecError
 from idegym.api.image_build import BuildBackend, ImageBuildSpec, context_uri_scheme
 from idegym.api.status import Status
 from idegym.backend.utils.image_builder.base import BuildHandle, ImageBuilder
@@ -199,7 +200,7 @@ def validate_cloudbuild_spec(spec: ImageBuildSpec) -> None:
         return
     scheme = context_uri_scheme(spec.context_uri)
     if scheme != "gs":
-        raise ValueError(
+        raise UnsupportedBuildSpecError(
             f"The cloudbuild_gke backend can only fetch a 'gs://' build context, got '{scheme}://'. "
             "Stage the archive in GCS, or use the kaniko backend, which also fetches s3:// and https://."
         )
@@ -379,7 +380,7 @@ class CloudBuildGKEImageBuilder(ImageBuilder):
             return self._machine_type
         if spec.machine_type not in self._allowed_machine_types:
             permitted = ", ".join(self._allowed_machine_types) or "none — no per-request machine type is permitted"
-            raise ValueError(
+            raise UnsupportedBuildSpecError(
                 f"Machine type '{spec.machine_type}' is not permitted by this deployment. Allowed: {permitted}."
             )
         return spec.machine_type
@@ -411,6 +412,10 @@ class CloudBuildGKEImageBuilder(ImageBuilder):
         return self._artifact_registry_client
 
     # -- ImageBuilder -------------------------------------------------------------------
+
+    def validate_spec(self, spec: ImageBuildSpec) -> None:
+        validate_cloudbuild_spec(spec)
+        self._resolve_machine_type(spec)
 
     async def submit_build(
         self,

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from idegym.api.download import ArchiveDescriptor, Authorization, DownloadRequest
+from idegym.api.exceptions import UnsupportedBuildSpecError
 from idegym.api.image_build import ImageBuildSpec
 from idegym.api.status import Status
 from idegym.backend.utils.image_builder.cloudbuild_gke import (
@@ -409,6 +410,18 @@ def test_a_machine_type_outside_the_allowlist_is_refused():
 def test_any_machine_type_is_refused_when_the_allowlist_is_empty():
     with pytest.raises(ValueError, match="no per-request machine type is permitted"):
         _resource_builder()._resolve_machine_type(_spec(machine_type="E2_HIGHCPU_8"))
+
+
+def test_the_up_front_check_accepts_secrets_this_backend_mounts():
+    _resource_builder().validate_spec(_spec(secrets={"gh_token": _SECRET_RESOURCE}))
+
+
+def test_the_up_front_check_refuses_what_submit_would():
+    """The orchestrator validates every image before submitting any, so the checks must match."""
+    with pytest.raises(UnsupportedBuildSpecError, match="not permitted by this deployment"):
+        _resource_builder().validate_spec(_spec(machine_type="E2_HIGHCPU_32"))
+    with pytest.raises(UnsupportedBuildSpecError, match="only fetch a 'gs://' build context"):
+        _resource_builder().validate_spec(_spec(context_uri="s3://bucket/ctx.tar.gz"))
 
 
 def test_no_requested_machine_type_uses_the_deployment_default():

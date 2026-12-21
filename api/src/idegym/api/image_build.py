@@ -45,8 +45,9 @@ def context_uri_scheme(value: str) -> str:
     return match.group("scheme").lower()
 
 
-# A Dockerfile ``ARG`` name. Secret ids are held to the same pattern: Kaniko passes each one as a
-# build arg, and a name containing spaces or ``=`` could inject extra arguments there.
+# A Dockerfile ``ARG`` name. Secret ids are held to the same pattern: each one is spliced into a
+# ``--secret id=<id>,env=<var>`` argument and an environment variable name on Cloud Build, where a
+# name containing spaces, ``,`` or ``=`` could inject extra arguments.
 _BUILD_ARG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # ``projects/<project>/secrets/<secret>``, optionally pinned to ``/versions/<version>``.
@@ -76,8 +77,8 @@ def validate_build_arg_names(mapping: dict[str, str], *, field: str) -> dict[str
 def check_build_arg_collisions(secrets: dict[str, str], secret_build_args: list[str]) -> None:
     """Reject a name claimed by both secret sources.
 
-    Both become ``--build-arg`` on Kaniko, so a name in each would be passed twice and leave which
-    value wins up to argument order.
+    A Dockerfile reads a name either as an ``ARG`` or as a mounted secret, so a name in each would
+    leave it unclear which source the build means.
     """
     collisions = set(secrets) & set(secret_build_args)
     if collisions:
@@ -222,8 +223,8 @@ class ImageBuildSpec(BaseModel):
         default_factory=dict,
         description=(
             "Maps a Dockerfile secret id to a Secret Manager resource name, never to a value. "
-            "Cloud Build mounts each as a BuildKit secret; Kaniko has no mount mechanism and passes "
-            "them as build args instead, which exposes them in the image history."
+            "Cloud Build mounts each as a BuildKit secret. Kaniko has no mount mechanism, so the kaniko "
+            "backend refuses an image that declares secrets rather than expose them as build args."
         ),
     )
     tag: Optional[str] = Field(

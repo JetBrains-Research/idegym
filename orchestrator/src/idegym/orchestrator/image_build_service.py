@@ -12,6 +12,7 @@ from idegym.orchestrator.database.database import get_db_session, save_job_statu
 from idegym.utils import __version__
 from idegym.utils.logging import get_logger
 from idegym.utils.path import get_base_filename
+from pydantic import ValidationError
 
 logger = get_logger(__name__)
 
@@ -149,11 +150,24 @@ class ImageBuildService:
         request_id = str(uuid4())
         logger.info(f"Generated request_id: {request_id} for build_and_push_images")
 
-        images = Image.load_all(path.read_text())
+        try:
+            images = Image.load_all(path.read_text())
+        except ValidationError as e:
+            # Not chained and not str(e): pydantic echoes the offending input, which here is a
+            # definition that may carry a project download token.
+            details = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in e.errors())
+            raise ValueError(f"Invalid image definition ({details})") from None
         logger.info(f"Parsed {len(images)} image definition(s) from YAML")
 
-        for image in images:
-            spec = image.to_spec()
+        specs = [image.to_spec() for image in images]
+        # Every definition is checked before any is submitted, so one the backend must refuse — a
+        # Kaniko image with `secrets`, say — fails the whole request instead of leaving the builds
+        # ahead of it running.
+        for spec in specs:
+            self._builder.validate_spec(spec)
+            self.resolve_tag(spec)
+
+        for spec in specs:
             job_name = await self.build_and_push_single_image(spec, request_id=request_id)
             job_names.append(job_name)
 

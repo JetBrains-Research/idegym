@@ -37,6 +37,7 @@ uv add idegym-image-builder idegym-plugins
   - [GKE Cloud Build backend](#gke-cloud-build-backend)
   - [Backend capability matrix](#backend-capability-matrix)
   - [Build secrets across backends](#build-secrets-across-backends)
+    - [Private downloads: which backend](#private-downloads-which-backend)
   - [Build cost and deduplication](#build-cost-and-deduplication)
 - [Writing Custom Plugins](#writing-custom-plugins)
 
@@ -276,8 +277,9 @@ Map a Dockerfile secret id to a **Secret Manager resource name** — never a val
 image = image.with_secrets(gh_token="projects/my-project/secrets/gh-token/versions/latest")
 ```
 
-Only names travel in the definition; the value is resolved at build time. **How it reaches the build
-differs by backend, and so does the Dockerfile you must write** — see
+Only names travel in the definition; Cloud Build resolves the value at build time and BuildKit mounts
+it. **This needs the `cloudbuild_gke` backend**: the `kaniko` backend has no secret mount and refuses an
+image that declares `secrets` before it creates anything. See
 [Build secrets across backends](#build-secrets-across-backends).
 
 ### `.with_destination(tag=... | registry=..., version=...)`
@@ -666,8 +668,9 @@ Loads a project into the container image. Five sources are supported:
 #### `from_git` — via IdeGYM download infrastructure
 
 Downloads the repository as an archive using IdeGYM's download/extract scripts. The archive URL and
-optional auth token are injected as Docker ARGs so they are evaluated at build time (Kaniko passes them
-via `--build-arg`). Use this for pinned commits and private repos with token auth.
+optional auth token are injected as Docker ARGs so they are evaluated at build time. Use this for pinned
+commits and private repos with token auth — and for a private repo, build on `cloudbuild_gke`, the one
+backend that keeps the token secret (see [Private downloads](#private-downloads-which-backend)).
 
 ```python
 from idegym.plugins.defaults.image import Project
@@ -789,7 +792,8 @@ Project.from_git_clone(
 
 **Notes on `git` and `resource` sources:**
 - The download URL and auth token are passed as Docker ARGs (`IDEGYM_PROJECT_ARCHIVE_URL`,
-  `IDEGYM_AUTH_TYPE`, `IDEGYM_AUTH_TOKEN`). Kaniko injects them via `--build-arg`.
+  `IDEGYM_AUTH_TYPE`, `IDEGYM_AUTH_TOKEN`). Kaniko injects them via `--build-arg`, so the token is
+  readable from the build Job; Cloud Build mounts the token as a BuildKit secret instead.
 - `ctx.request` is set to a `DownloadRequest`, which the builder uses to inject these ARGs.
 - Only one `git`/`resource` project plugin is allowed per image.
 
@@ -1104,8 +1108,8 @@ bucket; project sources are still fetched at build time via the same archive bui
 It submits asynchronously and polls the build, via the `google-cloud-build` Python client (no `gcloud`
 CLI dependency in the orchestrator image).
 
-**Auth token handling.** Unlike Kaniko (which passes `IDEGYM_AUTH_TOKEN` as a `--build-arg`), the
-Cloud Build backend passes the token as a **BuildKit build secret**: `build.steps[].args` are stored on
+**Auth token handling.** Unlike Kaniko (which passes `IDEGYM_AUTH_TOKEN` as a `--build-arg`, readable
+by anyone who can read the build Job), the Cloud Build backend passes the token as a **BuildKit build secret**: `build.steps[].args` are stored on
 the Build resource and readable by anyone with build-viewer access, so a `--build-arg` there would leak
 the credential. Instead the backend ships the token as a separate file in the (access-controlled) GCS
 build context and rewrites the token-consuming `RUN` to `--mount=type=secret,id=idegym_auth_token`,
@@ -1189,8 +1193,9 @@ from a build log.
 | `context_uri` **and** plugin `context_files` together | **no** — see below | yes |
 | Plugin `context_files` (idea/pycharm scripts) | yes, via a git checkout | yes, packed into the context tar |
 | BuildKit-only syntax (heredocs, `RUN --mount`, `COPY --link`) | **no** — rejected | yes, via `BUILDKIT_SYNTAX` |
-| `secret_build_args` (from the orchestrator's environment) | yes | yes |
-| `secrets` (Secret Manager) | as build args — **exposed**, see below | as BuildKit secret mounts |
+| Project download token (`auth` on a `git`/`resource` project) | as a build arg — **exposed**, warned | as a BuildKit secret mount |
+| `secret_build_args` (from the orchestrator's environment) | as build args — **exposed**, warned | as build args — visible in the Build request |
+| `secrets` (Secret Manager) | **no** — refused | as BuildKit secret mounts |
 | `machine_type` / `disk_size_gb` | no — use `resources` | yes |
 | `timeout_seconds` | yes (monitor deadline only) | yes |
 | `skip_existing` | no — an identical resubmission rebuilds | yes |
@@ -1207,13 +1212,14 @@ registry themselves before submitting.
 
 ### Build secrets across backends
 
-There are two separate mechanisms, and they need **different Dockerfiles**:
+There are three ways a credential reaches a build, and the backends do not treat them alike:
 
-| | `secret_build_args` | `secrets` |
-|---|---|---|
-| Value comes from | the orchestrator's own environment | Secret Manager, per request |
-| Declared by | a plugin's `get_build_secrets()` | the caller |
-| Read in the Dockerfile as | `$NAME` | `$NAME` on Kaniko, a **mount** on Cloud Build |
+| | Project download token | `secret_build_args` | `secrets` |
+|---|---|---|---|
+| Value comes from | the image definition (`auth` on a `git`/`resource` project) | the orchestrator's own environment | Secret Manager, per request |
+| Declared by | the caller | a plugin's `get_build_secrets()` (e.g. `PluginSource.auth_env`) | the caller |
+| On `kaniko` | `--build-arg` — exposed, warned | `--build-arg` — exposed, warned | **refused** |
+| On `cloudbuild_gke` | BuildKit secret mount | `--build-arg` in the Build request | BuildKit secret mount |
 
 On `cloudbuild_gke`, a `secrets` entry becomes a real BuildKit secret mount and is read from the
 filesystem:
@@ -1223,22 +1229,38 @@ RUN --mount=type=secret,id=gh_token \
     git clone https://x-access-token:"$(cat /run/secrets/gh_token)"@github.com/org/private.git
 ```
 
-:::danger `secrets` under Kaniko is exposed in the image
-Kaniko has no `--mount=type=secret`. A `secrets` entry there is resolved and passed as a
-`--build-arg`, which means:
+:::danger `kaniko` cannot keep a build credential secret
+Kaniko has no `--mount=type=secret`. The only way to hand it a value is `--build-arg`, which means:
 
-- the value is **recorded in the image layer history** — `docker history` on the pushed image reveals
-  it;
-- the value is readable by anyone with `get jobs` / `get pods` in the build namespace.
+- the value is readable by anyone with `get jobs` / `get pods` in the build namespace;
+- the value may be recorded in the pushed image's layer history.
 
-The build emits a warning naming the backend and the affected ids, and that warning is persisted on
-the job record so it is visible after the fact. Treat images built this way as sensitive, prefer
-short-lived credentials, and keep the build namespace's RBAC tight.
+So the `kaniko` backend **refuses `secrets`**: a field that promises a secret mount is rejected before
+any Job is created, with an error naming `cloudbuild_gke` (`IDEGYM_BUILD_BACKEND=cloudbuild_gke`), and
+the whole request fails — no image in it starts building. `POST /api/build-push-images` answers
+`400 Bad Request`.
+
+The project download token and plugin `secret_build_args` are still accepted, so that private projects
+and private IDE plugins stay buildable on the default backend. Each travels as a single `--build-arg` —
+never in the Job's container env or the Dockerfile ConfigMap — and the build records a warning naming
+the credentials (never their values) on the job record. Treat such images as sensitive, prefer
+short-lived, narrowly scoped tokens, and keep the build namespace's RBAC tight.
 :::
 
-Because the two mechanisms read the secret differently, **supplying `secrets` on Kaniko does not make
-a mount-style Dockerfile work there** — `RUN --mount` is still rejected. A Dockerfile that consumes
-secrets via mounts is `cloudbuild_gke`-only, whatever else you configure.
+#### Private downloads: which backend
+
+| You need | Use | Why |
+|---|---|---|
+| A private project (`git`/`resource` source with `auth`) | `cloudbuild_gke` | the token is a BuildKit secret mount, absent from the Build request and the image history. `kaniko` builds it, with the token exposed in the Job spec |
+| A private IDE plugin (`PluginSource.auth_env`) | either, knowingly | `secret_build_args` are build args on both backends; the value comes from the orchestrator's environment, so scope that token to the plugin download alone |
+| Any other build-time credential | `cloudbuild_gke` with `secrets` | the only mechanism that is a secret mount end to end; `kaniko` refuses it |
+
+A Dockerfile that consumes secrets via mounts is `cloudbuild_gke`-only in any case: `RUN --mount` is
+BuildKit syntax, which `kaniko` rejects.
+
+Whatever the backend, values stay out of everything IdeGYM records: `ImageBuildSpec` serializes secret
+*names* only (the project token is excluded from serialization), job records and logs name credentials
+without their values, and an error from `POST /api/build-push-images` does not echo the submitted YAML.
 
 **Additional IAM.** Beyond the roles listed above, the builder's service account needs
 `roles/secretmanager.secretAccessor` on every secret named in `secrets`, and read access on the bucket

@@ -425,10 +425,10 @@ class Image(BaseModel):
     def with_secrets(self, **secrets: str) -> Self:
         """Return a copy with additional build secrets, given as Secret Manager resource names.
 
-        Only names travel in the definition; the value is resolved at build time, and how it reaches
-        the build depends on the backend. Cloud Build mounts it (``RUN --mount=type=secret,id=<id>``)
-        while Kaniko passes it as a build arg, recording it in the image history — so a Dockerfile
-        written against a mount is Cloud-Build-only.
+        Only names travel in the definition; Cloud Build resolves the value at build time and mounts it
+        (``RUN --mount=type=secret,id=<id>``). Secrets need the ``cloudbuild_gke`` backend: Kaniko has
+        no secret mount, and refuses an image that declares any rather than expose the value as a
+        build arg.
         """
         merged = {**self.secrets, **secrets}
         validate_secret_mapping(merged)

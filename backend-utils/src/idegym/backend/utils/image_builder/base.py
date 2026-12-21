@@ -19,8 +19,8 @@ class BuildHandle:
     scheme is a `BuildBackend` value; the location layout is the backend's own.
 
     `warnings` carries caveats about *this* build that the orchestrator records on the job,
-    so they outlive a build-time log line. The build-arg exposure a Kaniko build with
-    `secrets` incurs is the motivating case.
+    so they outlive a build-time log line. The build-arg exposure of a credential a Kaniko
+    build cannot mount is the motivating case. A warning names what it is about, never a value.
 
     `monitor_timeout` is how long to poll *this* build, which the backend knows because it
     granted it. `ImageBuilder.monitor_timeout` describes only the deployment default, so a
@@ -55,6 +55,14 @@ class ImageBuilder(ABC):
         monitor would mark a still-running build as failed.
         """
         return self.DEFAULT_MONITOR_TIMEOUT
+
+    def validate_spec(self, spec: ImageBuildSpec) -> None:
+        """Raise ``UnsupportedBuildSpecError`` if this backend cannot build ``spec`` as given.
+
+        Runs for every definition in a request before any of them is submitted, so a request one
+        backend must refuse fails whole and leaves no build behind. ``submit_build`` repeats the
+        check for callers that submit directly. Must not touch the network.
+        """
 
     @abstractmethod
     async def submit_build(
