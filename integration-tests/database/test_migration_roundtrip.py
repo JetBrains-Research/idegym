@@ -39,6 +39,7 @@ TABLES_BY_REVISION = {
     "004": set(),
     "005": set(),
     "006": set(),
+    "007": set(),
 }
 
 # Columns revision 003 adds, and whose data its downgrade deliberately discards.
@@ -62,7 +63,14 @@ COLUMNS_ADDED_BY_006 = {
     "async_operations": {"payloads_expired_at"},
 }
 
+# Same for 007, which stores the idempotency key a client sent with a request.
+COLUMNS_ADDED_BY_007 = {
+    "async_operations": {"idempotency_key", "request_hash"},
+}
+
 RETENTION_INDEXES = ("ix_async_operations_terminal_finished", "ix_async_operations_payload_retention")
+IDEMPOTENCY_INDEX = "uq_async_operations_client_idempotency_key"
+ASYNC_OPERATION_INDEXES = (*RETENTION_INDEXES, IDEMPOTENCY_INDEX)
 
 
 @pytest.fixture
@@ -120,11 +128,11 @@ async def execute_outside_transaction(engine: AsyncEngine, statement: str) -> No
         await autocommit.execute(text(statement))
 
 
-async def retention_index_definitions(engine: AsyncEngine) -> dict[str, str]:
+async def index_definitions(engine: AsyncEngine) -> dict[str, str]:
     async with engine.connect() as conn:
         rows = await conn.execute(
             text("SELECT indexname, indexdef FROM pg_indexes WHERE indexname = ANY(:names)"),
-            {"names": list(RETENTION_INDEXES)},
+            {"names": list(ASYNC_OPERATION_INDEXES)},
         )
         return {name: definition for name, definition in rows}
 
@@ -196,6 +204,10 @@ async def seed_revision_006(engine: AsyncEngine) -> None:
     await execute(engine, "UPDATE async_operations SET request = NULL, result = NULL, payloads_expired_at = 4")
 
 
+async def seed_revision_007(engine: AsyncEngine) -> None:
+    await execute(engine, "UPDATE async_operations SET idempotency_key = 'retry-1', request_hash = 'hash'")
+
+
 SEEDS = {
     "001": seed_revision_001,
     "002": seed_revision_002,
@@ -203,6 +215,7 @@ SEEDS = {
     "004": seed_revision_004,
     "005": seed_revision_005,
     "006": seed_revision_006,
+    "007": seed_revision_007,
 }
 
 
@@ -214,7 +227,7 @@ async def test_round_trip_through_every_revision(manager: MigrationManager):
     """
     engine = manager.engine
     chain = manager.revision_chain()
-    assert chain == ["001", "002", "003", "004", "005", "006"], "update this test's per-revision expectations"
+    assert chain == ["001", "002", "003", "004", "005", "006", "007"], "update this test's per-revision expectations"
 
     expected_tables: set[str] = set()
     for revision in chain:
@@ -226,7 +239,13 @@ async def test_round_trip_through_every_revision(manager: MigrationManager):
         assert expected_tables <= await table_names(engine)
         await SEEDS[revision](engine)
 
-    for added in (COLUMNS_ADDED_BY_003, COLUMNS_ADDED_BY_004, COLUMNS_ADDED_BY_005, COLUMNS_ADDED_BY_006):
+    for added in (
+        COLUMNS_ADDED_BY_003,
+        COLUMNS_ADDED_BY_004,
+        COLUMNS_ADDED_BY_005,
+        COLUMNS_ADDED_BY_006,
+        COLUMNS_ADDED_BY_007,
+    ):
         for table, columns in added.items():
             assert columns <= await column_names(engine, table)
 
@@ -247,22 +266,53 @@ async def test_round_trip_through_every_revision(manager: MigrationManager):
 
 
 async def test_downgrading_only_the_last_revision_preserves_rows(manager: MigrationManager):
-    """head -> 005, the one-release rollback: rows survive, only the expiry marker and indexes go.
+    """head -> 006, the one-release rollback: rows survive, only the idempotency keys and their index go.
 
-    Upgrading again brings the column back empty, since the downgrade discards the markers.
+    Upgrading again brings the columns back empty, and a second row with the key the seeded row
+    had is then accepted, since nothing remembers it.
     """
     engine = manager.engine
     await manager.migrate_to("heads")
     for seed in SEEDS.values():
         await seed(engine)
-    assert set(await retention_index_definitions(engine)) == set(RETENTION_INDEXES)
+    assert set(await index_definitions(engine)) == set(ASYNC_OPERATION_INDEXES)
+
+    plan = await manager.migrate_to("006", allow_downgrade=True)
+    assert plan.revisions == ("007",)
+    assert await manager.get_current_revision() == "006"
+    for table, columns in COLUMNS_ADDED_BY_007.items():
+        assert not columns & await column_names(engine, table)
+    assert set(await index_definitions(engine)) == set(RETENTION_INDEXES)
+    assert await scalar(engine, "SELECT count(*) FROM async_operations") == 1
+    assert await scalar(engine, "SELECT payloads_expired_at FROM async_operations") == 4
+
+    await manager.migrate_to("heads")
+    assert await scalar(engine, "SELECT idempotency_key FROM async_operations") is None
+    await execute(
+        engine,
+        "INSERT INTO async_operations (request_type, client_id, idempotency_key) VALUES ('START_SERVER', :id, 'retry-1')",
+        id=CLIENT_ID,
+    )
+    assert await scalar(engine, "SELECT count(*) FROM async_operations WHERE idempotency_key = 'retry-1'") == 1
+
+
+async def test_downgrading_past_revision_006_preserves_rows(manager: MigrationManager):
+    """head -> 005: rows survive, only the expiry marker, the idempotency keys, and their indexes go.
+
+    Upgrading again brings the columns back empty, since the downgrade discards the markers.
+    """
+    engine = manager.engine
+    await manager.migrate_to("heads")
+    for seed in SEEDS.values():
+        await seed(engine)
+    assert set(await index_definitions(engine)) == set(ASYNC_OPERATION_INDEXES)
 
     plan = await manager.migrate_to("005", allow_downgrade=True)
-    assert plan.revisions == ("006",)
+    assert plan.revisions == ("007", "006")
     assert await manager.get_current_revision() == "005"
-    for table, columns in COLUMNS_ADDED_BY_006.items():
+    for table, columns in (COLUMNS_ADDED_BY_006 | COLUMNS_ADDED_BY_007).items():
         assert not columns & await column_names(engine, table)
-    assert await retention_index_definitions(engine) == {}
+    assert await index_definitions(engine) == {}
     assert await scalar(engine, "SELECT count(*) FROM async_operations") == 1
     assert await scalar(engine, "SELECT count(*) FROM servers") == 1
     assert await scalar(engine, "SELECT keepalive_until FROM servers") == 1
@@ -273,25 +323,27 @@ async def test_downgrading_only_the_last_revision_preserves_rows(manager: Migrat
     assert await scalar(engine, "SELECT payloads_expired_at FROM async_operations") is None
 
 
-async def test_retention_indexes_match_the_orm_models(manager: MigrationManager):
-    """006_up.sql and ``models.py`` build the same partial indexes.
+async def test_async_operation_indexes_match_the_orm_models(manager: MigrationManager):
+    """006_up.sql, 007_up.sql, and ``models.py`` build the same partial indexes.
 
     The rest of the suite gets its indexes from the models, so a predicate that drifted in
-    the SQL would leave production without the index the retention queries were tested on.
+    the SQL would leave production without the index the retention queries were tested on,
+    or with one ON CONFLICT cannot infer.
     """
     engine = manager.engine
     await manager.migrate_to("heads")
-    migrated = await retention_index_definitions(engine)
+    migrated = await index_definitions(engine)
     assert "WHERE" in migrated["ix_async_operations_terminal_finished"]
     assert "payloads_expired_at IS NULL" in migrated["ix_async_operations_payload_retention"]
+    assert "UNIQUE" in migrated[IDEMPOTENCY_INDEX]
 
-    for index in RETENTION_INDEXES:
+    for index in ASYNC_OPERATION_INDEXES:
         await execute(engine, f"DROP INDEX {index}")
     async with engine.begin() as conn:
         for index in Base.metadata.tables["async_operations"].indexes:
             await conn.run_sync(index.create)
 
-    assert await retention_index_definitions(engine) == migrated
+    assert await index_definitions(engine) == migrated
 
 
 async def test_an_invalid_leftover_index_stops_the_upgrade(manager: MigrationManager):
@@ -319,9 +371,35 @@ async def test_an_invalid_leftover_index_stops_the_upgrade(manager: MigrationMan
 
     await execute_outside_transaction(engine, "DROP INDEX CONCURRENTLY IF EXISTS ix_async_operations_terminal_finished")
     await manager.migrate_to("heads")
-    assert await manager.get_current_revision() == "006"
-    assert set(await retention_index_definitions(engine)) == set(RETENTION_INDEXES)
+    assert await manager.get_current_revision() == "007"
+    assert set(await index_definitions(engine)) == set(ASYNC_OPERATION_INDEXES)
     assert await scalar(engine, "SELECT count(*) FROM async_operations") == 2
+
+
+async def test_an_invalid_leftover_idempotency_index_stops_the_upgrade(manager: MigrationManager):
+    """Same for 007: an INVALID unique index would make every ON CONFLICT insert fail.
+
+    The upgrade stays on 006 with the columns already added, and goes through once the
+    index is dropped as the error says.
+    """
+    engine = manager.engine
+    await manager.migrate_to("006")
+    await seed_revision_001(engine)
+    await execute(engine, "INSERT INTO async_operations (request_type) VALUES ('START_SERVER')")
+    with pytest.raises(DBAPIError):
+        await execute_outside_transaction(
+            engine, f"CREATE UNIQUE INDEX CONCURRENTLY {IDEMPOTENCY_INDEX} ON async_operations (request_type)"
+        )
+
+    with pytest.raises(MigrationError, match=f"{IDEMPOTENCY_INDEX} is missing or invalid"):
+        await manager.migrate_to("heads")
+    assert await manager.get_current_revision() == "006"
+    assert COLUMNS_ADDED_BY_007["async_operations"] <= await column_names(engine, "async_operations")
+
+    await execute_outside_transaction(engine, f"DROP INDEX CONCURRENTLY IF EXISTS {IDEMPOTENCY_INDEX}")
+    await manager.migrate_to("heads")
+    assert await manager.get_current_revision() == "007"
+    assert "idempotency_key IS NOT NULL" in (await index_definitions(engine))[IDEMPOTENCY_INDEX]
 
 
 async def test_downgrading_past_revision_003_preserves_rows(manager: MigrationManager):

@@ -5,7 +5,9 @@ PostgreSQL-specific SQL (regex ``~`` operator, FOR UPDATE SKIP LOCKED, etc.)
 is exercised faithfully.
 """
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from uuid import uuid4
@@ -51,6 +53,7 @@ from idegym.orchestrator.database.database import (
     recompute_rule_usage,
     regex_error,
     save_async_operation,
+    save_async_operation_once,
     save_idegym_server,
     save_job_status,
     save_resource_limit_rule,
@@ -63,10 +66,10 @@ from idegym.orchestrator.database.database import (
     update_job_status,
     update_resource_limit_rule,
 )
-from idegym.orchestrator.database.models import Client, IdeGYMServer, ResourceLimitRule
+from idegym.orchestrator.database.models import AsyncOperation, Client, IdeGYMServer, ResourceLimitRule
 from idegym.orchestrator.router import server as server_router
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import event, func, select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 pytestmark = pytest.mark.integration
 
@@ -841,6 +844,116 @@ async def test_save_and_get_async_operation(db: AsyncSession):
     fetched = await get_async_operation(db, op.id)
     assert fetched is not None
     assert fetched.id == op.id
+
+
+@pytest.fixture
+async def engine(db: AsyncSession, db_url: str) -> AsyncIterator[AsyncEngine]:
+    """A pool of its own, so concurrent callers each get a connection; depends on ``db`` for the schema."""
+    engine = create_async_engine(db_url, pool_size=4, max_overflow=0)
+    yield engine
+    await engine.dispose()
+
+
+@pytest.fixture
+def sessions(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
+
+
+async def _save_once(sessions: async_sessionmaker[AsyncSession], client_id, key: str, request_hash: str = "hash"):
+    async with sessions() as session:
+        return await save_async_operation_once(
+            session, AsyncOperationType.START_SERVER, client_id, key, request_hash, request={"server_name": "srv"}
+        )
+
+
+async def _operation_count(db: AsyncSession) -> int:
+    return (await db.execute(select(func.count()).select_from(AsyncOperation))).scalar_one()
+
+
+async def test_save_async_operation_once_returns_the_operation_saved_under_the_key(db: AsyncSession):
+    client = await _make_client(db)
+
+    first, first_created = await save_async_operation_once(
+        db, AsyncOperationType.START_SERVER, client.id, "retry-1", "hash-a", request={"server_name": "srv"}
+    )
+    again, again_created = await save_async_operation_once(
+        db, AsyncOperationType.START_SERVER, client.id, "retry-1", "hash-b", request={"server_name": "other"}
+    )
+
+    assert (first_created, again_created) == (True, False)
+    assert again.id == first.id
+    assert first.status == AsyncOperationStatus.SCHEDULED
+    assert first.scheduled_at is not None
+    # The stored hash, not the one this call sent, so the caller can spot a reused key.
+    assert again.request_hash == "hash-a"
+    assert json.loads(again.request) == {"server_name": "srv"}
+    assert await _operation_count(db) == 1
+
+
+async def test_concurrent_save_async_operation_once_creates_one_operation(db: AsyncSession, sessions):
+    client = await _make_client(db)
+
+    results = await asyncio.gather(*(_save_once(sessions, client.id, "retry-1") for _ in range(2)))
+
+    assert sorted(created for _, created in results) == [False, True]
+    assert results[0][0].id == results[1][0].id
+    assert await _operation_count(db) == 1
+
+
+@pytest.mark.parametrize("first_commits", [True, False], ids=["first-commits", "first-rolls-back"])
+async def test_save_async_operation_once_waits_for_an_uncommitted_insert_of_the_key(
+    db: AsyncSession, engine: AsyncEngine, sessions, first_commits: bool
+):
+    """A retry racing the first attempt waits for it, then returns its row or, if it rolled back, creates one."""
+    client = await _make_client(db)
+    async with engine.connect() as first:
+        inserted = await first.execute(
+            text(
+                "INSERT INTO async_operations (request_type, status, client_id, idempotency_key, request_hash)"
+                " VALUES ('START_SERVER', 'SCHEDULED', :client_id, 'retry-1', 'hash') RETURNING id"
+            ),
+            {"client_id": client.id},
+        )
+        first_id = inserted.scalar_one()
+        retry = asyncio.create_task(_save_once(sessions, client.id, "retry-1"))
+        async with asyncio.timeout(10):
+            while (await first.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted"))).scalar_one() == 0:
+                assert not retry.done(), "the retry did not wait for the uncommitted insert"
+                await asyncio.sleep(0.02)
+        if first_commits:
+            await first.commit()
+        else:
+            await first.rollback()
+        operation, created = await retry
+
+    assert created is not first_commits
+    assert (operation.id == first_id) is first_commits
+    assert await _operation_count(db) == 1
+
+
+async def test_save_async_operation_once_scopes_the_key_to_the_client(db: AsyncSession):
+    client = await _make_client(db, "alpha")
+    other = await _make_client(db, "beta")
+
+    first, _ = await save_async_operation_once(db, AsyncOperationType.START_SERVER, client.id, "retry-1", "hash")
+    second, created = await save_async_operation_once(db, AsyncOperationType.START_SERVER, other.id, "retry-1", "hash")
+
+    assert created is True
+    assert second.id != first.id
+    assert await _operation_count(db) == 2
+
+
+async def test_operations_without_an_idempotency_key_are_never_deduplicated(db: AsyncSession):
+    client = await _make_client(db)
+
+    first = await save_async_operation(db, AsyncOperationType.START_SERVER, client_id=client.id)
+    second = await save_async_operation(db, AsyncOperationType.START_SERVER, client_id=client.id, request_hash="hash")
+    keyed = await save_async_operation(
+        db, AsyncOperationType.START_SERVER, client_id=client.id, idempotency_key="retry-1", request_hash="hash"
+    )
+
+    assert len({first.id, second.id, keyed.id}) == 3
+    assert (first.idempotency_key, keyed.idempotency_key, keyed.request_hash) == (None, "retry-1", "hash")
 
 
 async def test_update_async_operation_to_in_progress(db: AsyncSession):
