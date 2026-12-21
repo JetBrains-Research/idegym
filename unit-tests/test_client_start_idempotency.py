@@ -69,7 +69,22 @@ async def test_each_429_re_attempt_gets_a_new_key(mocker) -> None:
 
     await operations.start_server(image_tag=IMAGE, client_id=client_id, idempotency_key="key")
 
-    assert _sent_keys(utils) == ["key", "key-1", "key-2"]
+    keys = _sent_keys(utils)
+    assert keys[0] == "key"
+    assert len(set(keys)) == 3
+    assert "key-1" not in keys
+
+
+async def test_a_429_re_attempt_key_fits_the_length_limit(mocker) -> None:
+    mocker.patch("idegym.client.operations.servers.sleep", new=mocker.AsyncMock())
+    client_id = uuid4()
+    started = StartServerResponse(namespace="idegym", client_id=client_id, server_id=5)
+    busy = ErrorResponse(status_code=429, body="quota")
+    operations, utils = _server_operations(mocker, [_accepted(client_id)] * 2, [busy, started])
+
+    await operations.start_server(image_tag=IMAGE, client_id=client_id, idempotency_key="k" * 128)
+
+    assert len(_sent_keys(utils)[1]) <= 128
 
 
 async def test_a_generated_key_is_shared_by_the_posts_of_one_call(mocker) -> None:

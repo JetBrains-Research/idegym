@@ -1,3 +1,4 @@
+import hashlib
 import math
 import time
 from asyncio import sleep
@@ -153,7 +154,7 @@ class ServerOperations:
                 max_restarts=max_restarts,
                 labels=labels or {},
                 annotations=annotations or {},
-                idempotency_key=idempotency_key if attempts == 0 else f"{idempotency_key}-{attempts}",
+                idempotency_key=idempotency_key if attempts == 0 else self._re_attempt_key(idempotency_key, attempts),
             )
             try:
                 response_raw = await self._utils.make_request(
@@ -209,6 +210,11 @@ class ServerOperations:
                     await sleep(retry_delay_in_seconds)
                 else:
                     return response
+
+    @staticmethod
+    def _re_attempt_key(idempotency_key: str, attempts: int) -> str:
+        # A digest keeps the key within the request's length limit and clear of keys the caller chose itself.
+        return hashlib.sha256(f"{idempotency_key}\0{attempts}".encode()).hexdigest()
 
     @staticmethod
     def _still_rate_limited(response: ErrorResponse, attempts: int, timeout_in_seconds: float) -> IdeGYMBusyError:
