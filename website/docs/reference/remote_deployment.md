@@ -265,6 +265,51 @@ When `ingress.tls.enabled=true`, the `Ingress` template references a TLS secret 
 By default, the name is derived from the release, but can be overridden with `ingress.tls.secretName`.
 Provision the secret with [cert-manager](https://cert-manager.io) or pre-create it manually.
 
+### Watcher security context
+
+The watcher runs as its image's non-root user (`watcher`, UID/GID 1000) and, by default, satisfies
+the [`restricted`](https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted)
+Pod Security Standard. The chart sets it in two places:
+
+```yaml
+watcher:
+  securityContext:            # pod level
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:   # the watcher container
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+```
+
+Running as the image's user (UID 1000), the watcher mounts no volumes and writes only to `/tmp`
+and its own home directory, so it needs neither `fsGroup` nor a writable volume.
+
+Helm merges your values into these maps key by key, so an override adds to the defaults rather
+than replacing them — `watcher.securityContext: {}` changes nothing. To drop a default, set that
+key to `null`. For example, on a platform that assigns each namespace its own UID range (OpenShift's
+`restricted-v2`):
+
+```yaml
+watcher:
+  securityContext:
+    runAsUser: null
+    runAsGroup: null
+```
+
+Running under an assigned UID is untested. The watcher starts through `uv run`, which needs a
+writable cache under `$HOME`, and an assigned UID with no passwd entry usually gets an unwritable
+`HOME`. Set `HOME` (or `UV_CACHE_DIR`) to a writable path such as `/tmp` through `watcher.extraEnv`
+if the pod fails to start.
+
+Keep `runAsUser` whenever you keep `runAsNonRoot` and the platform does not assign a UID itself: the
+image names its user instead of numbering it, so without a numeric `runAsUser` the kubelet cannot
+verify it is non-root and refuses to start the container (`CreateContainerConfigError`).
+
 ---
 
 ## Step 6: Deploy

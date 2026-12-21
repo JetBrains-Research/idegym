@@ -32,6 +32,10 @@ spec:
         - name: watcher
           image: "{{ .Values.watcher.image.repository }}:{{ .Values.watcher.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.watcher.image.pullPolicy }}
+          {{- with .Values.watcher.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.containerPort }}
