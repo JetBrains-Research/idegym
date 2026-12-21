@@ -251,9 +251,13 @@ calls the operation the API itself runs (`stop_server_request`, `restart_server_
 the quota release, and the limit rule's counters drift. Anything that changes which rule a server
 falls under must rebuild the counters with `recalculate_rule_usage` in the same transaction, after
 `lock_resource_limit_rules`. Code that reserves or releases quota must find its rule through
-`find_matching_resource_limit_rule(..., for_update=True)`, which first takes the rule set's advisory
-lock in shared mode: row locks alone let a match that waited on a locked rule return a rule an edit
-has just outranked, because PostgreSQL re-checks the waited-on row but does not re-run the ORDER BY.
+`find_matching_resource_limit_rule(..., lock_rule_set=True)`, which first takes the rule set's
+advisory lock in shared mode (`lock_rule_set_shared`), so no edit can outrank the matched rule
+before the transaction ends. It then changes each row with one conditional `UPDATE ... RETURNING`,
+never `SELECT ... FOR UPDATE` plus a check in Python: a reservation adds to the rule only
+`WHERE used + request <= limit`, and a server moves to a terminal status only `WHERE` it is not
+terminal yet, releasing quota only if that `UPDATE` returned the row, so concurrent stops release
+once. Take the locks in one order: the rule set lock, then the server row, then the rule row.
 The pod shell (`router/dashboard_shell.py`) is guarded the same way at the WebSocket handshake,
 and re-reads the pod to check it carries the sandbox labels before any exec: the page's links are
 not a check, and a shell in the orchestrator's or PostgreSQL's pod exposes the database credentials.

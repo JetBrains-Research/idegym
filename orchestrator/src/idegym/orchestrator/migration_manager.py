@@ -118,7 +118,9 @@ class MigrationManager:
         stopped first.
 
         The connection runs in autocommit: the lock is session-level, and an open transaction
-        here would hold back every ``CREATE INDEX CONCURRENTLY`` a migration runs, forever.
+        here would hold back every ``CREATE INDEX CONCURRENTLY`` a migration runs, forever. It
+        would also sit idle for the whole run, and the pool's ``idle_in_transaction_session_timeout``
+        would end the session and drop the lock while the migration is still going.
         """
         async with self.engine.connect() as conn:
             conn = await conn.execution_options(isolation_level="AUTOCOMMIT")

@@ -8,7 +8,6 @@ from idegym.api.orchestrator.operations import AsyncOperationStatus, AsyncOperat
 from idegym.api.orchestrator.servers import AliveServerInfo, ErrorResponse, StartServerRequest
 from idegym.orchestrator.database.database import (
     check_resources_and_save_server,
-    create_client,
     extend_idegym_server_keepalive,
     find_matching_finished_server,
     find_snapshot_by_request_hash,
@@ -32,12 +31,14 @@ from idegym.orchestrator.database.database import (
     save_snapshot_job,
     save_snapshot_prepare_batch,
     save_snapshot_prepare_request,
+    settle_deletion_failed_server,
     update_async_operation,
     update_client_heartbeat,
     update_idegym_server_heartbeat,
     update_idegym_server_owner,
     update_snapshot_job,
 )
+from idegym.orchestrator.database.models import Client
 from idegym.utils.logging import get_logger
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -66,10 +67,16 @@ async def validate_client(db: AsyncSession, client_id: UUID):
 
 @with_db_session
 async def safely_register_new_client_in_db(db: AsyncSession, name: str, nodes_count: int, namespace: str):
-    # Table-level exclusive lock prevents two concurrent registrations for the same client name.
-    await db.execute(text("LOCK TABLE clients IN EXCLUSIVE MODE"))
+    # The exclusive lock, held until the commit below, keeps two registrations of one name with nodes
+    # from both reading the other as absent and both spinning nodes up. It queues every registration
+    # in the cluster, so it is taken only when there are nodes to decide about: with none,
+    # need_to_spin_up_nodes reads no other rows.
+    if nodes_count > 0:
+        await db.execute(text("LOCK TABLE clients IN EXCLUSIVE MODE"))
 
-    client = await create_client(db, name, nodes_count, namespace)
+    client = Client(name=name, nodes_count=nodes_count, namespace=namespace)
+    db.add(client)
+    await db.flush()
     spin_up_nodes = await need_to_spin_up_nodes(db=db, client_id=client.id)
     await db.commit()
     return client, spin_up_nodes
@@ -247,6 +254,12 @@ async def find_alive_servers(db: AsyncSession, client_id: UUID) -> list[AliveSer
 async def update_server_status(db: AsyncSession, server_id: int, availability_status: AvailabilityStatus):
     await update_idegym_server_heartbeat(db=db, server_id=server_id, availability=availability_status)
     logger.info(f"Updated IdeGYM server with ID {server_id} status to {availability_status}")
+
+
+@with_db_session
+async def settle_server_deletion(db: AsyncSession, server_id: int):
+    await settle_deletion_failed_server(db, server_id)
+    logger.info(f"Settled IdeGYM server with ID {server_id} as STOPPED")
 
 
 @with_db_session

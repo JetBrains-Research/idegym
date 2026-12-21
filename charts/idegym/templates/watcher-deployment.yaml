@@ -102,6 +102,19 @@ spec:
             - name: IDEGYM_SQLALCHEMY_MAX_OVERFLOW
               value: {{ .Values.watcher.sqlalchemy.maxOverflow | quote }}
             {{- end }}
+            {{- with .Values.watcher.sqlalchemy }}
+            {{- $timeouts := dict "LOCK_TIMEOUT_MS" .lockTimeoutMs "STATEMENT_TIMEOUT_MS" .statementTimeoutMs "IDLE_IN_TRANSACTION_TIMEOUT_MS" .idleInTransactionTimeoutMs }}
+            {{- range $suffix, $value := $timeouts }}
+            {{- /* 0 disables the timeout, so only an empty value falls back to the default. */}}
+            {{- if or $value (eq (toString $value) "0") }}
+            - name: IDEGYM_SQLALCHEMY_{{ $suffix }}
+              {{- /* A number from a values file is a float64 and would render as 1.8e+06. */}}
+              value: {{ if kindIs "float64" $value }}{{ int64 $value | quote }}{{ else }}{{ $value | quote }}{{ end }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            - name: IDEGYM_SQLALCHEMY_APPLICATION_NAME
+              value: "idegym-watcher"
             - name: IDEGYM_NODE_POOL_ENABLED
               value: "True"
             - name: IDEGYM_NODE_POOL_TAINT_KEY

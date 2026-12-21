@@ -28,10 +28,11 @@ from idegym.utils.serializer import serialize_as_json_string
 from opentelemetry.instrumentation.asyncpg import AsyncPGInstrumentor
 from opentelemetry.instrumentation.psycopg2 import Psycopg2Instrumentor
 from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
-from sqlalchemy import Text, func, literal, select, text, update
+from sqlalchemy import Row, Text, func, literal, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.ext.asyncio import async_sessionmaker as AsyncSessionMaker
+from sqlalchemy.orm.attributes import set_committed_value
 
 logger = get_logger(__name__)
 
@@ -75,9 +76,13 @@ def connect_db_engine(db_url: str, config: SQLAlchemyConfig) -> AsyncEngine:
     global SessionFactory
     db_engine: AsyncEngine = create_async_engine(
         url=db_url,
-        **config.model_dump(),
+        **config.engine_kwargs(),
     )
-    logger.info("Connected to database", url=db_engine.url.render_as_string(hide_password=True))
+    logger.info(
+        "Connected to database",
+        url=db_engine.url.render_as_string(hide_password=True),
+        application_name=config.application_name,
+    )
 
     AsyncPGInstrumentor().instrument()
     Psycopg2Instrumentor().instrument()
@@ -601,19 +606,37 @@ async def update_idegym_server_heartbeat(
     availability: str = AvailabilityStatus.ALIVE,
     details: Optional[str] = None,
 ) -> Optional[IdeGYMServer]:
-    server = await get_idegym_server(db, server_id)
-    if not server:
-        return None
+    """Move a live server to ``availability``; a terminal server is returned untouched.
 
-    if AvailabilityStatus(server.availability).is_terminal:
-        return server
+    One conditional ``UPDATE``: a writer that waited on the row re-checks its terminal guard against
+    the committed row, so two terminal writes cannot both release the quota, and a FINISHED write
+    cannot bring back a server that was just KILLED. Quota is released only by the write that moved
+    the row into a releasing status, after the rule set lock is taken (see
+    :func:`lock_resource_limit_rules` for the lock order).
+    """
+    releasing = availability in QUOTA_RELEASING_STATUSES
+    if releasing:
+        await lock_rule_set_shared(db)
 
-    server.last_heartbeat_time = current_time_millis()
-    server.availability = availability
+    values: dict[str, Any] = {"availability": availability, "last_heartbeat_time": current_time_millis()}
     if details is not None:
-        server.details = details
+        values["details"] = details
+    query = (
+        update(IdeGYMServer)
+        .where(
+            IdeGYMServer.id == server_id,
+            IdeGYMServer.availability.not_in([status for status in AvailabilityStatus if status.is_terminal]),
+        )
+        .values(**values)
+        .returning(IdeGYMServer)
+        .execution_options(populate_existing=True)
+    )
+    server = (await db.execute(query)).scalar_one_or_none()
+    if server is None:
+        await db.commit()
+        return await db.get(IdeGYMServer, server_id, populate_existing=True)
 
-    if availability in QUOTA_RELEASING_STATUSES:
+    if releasing:
         await subtract_resources_from_rule(db, server.client_name, server.cpu, server.ram)
 
     await db.commit()
@@ -627,46 +650,63 @@ async def settle_deletion_failed_server(db: AsyncSession, server_id: int) -> Opt
     status nothing moves it on, so a server whose Deployment was later deleted by hand would hold
     its CPU, RAM, and pod slot forever. Any other status is returned untouched.
 
-    The rule is locked before the server row, which is the order a quota release takes (the rule
-    while it runs, the server row when it commits), so the two cannot deadlock. The row is then
-    re-read under its lock, so two callers release the quota once.
+    The transition is one conditional ``UPDATE`` taken in the same lock order as every release, so
+    of two concurrent callers only the one that moved the row releases the quota.
     """
-    server = await get_idegym_server(db, server_id)
-    if server is None or server.availability != AvailabilityStatus.DELETION_FAILED:
-        return server
-    await find_matching_resource_limit_rule(db, server.client_name, for_update=True)
-    locked = (
-        select(IdeGYMServer)
-        .filter(IdeGYMServer.id == server_id)
-        .with_for_update()
+    await lock_rule_set_shared(db)
+    query = (
+        update(IdeGYMServer)
+        .where(IdeGYMServer.id == server_id, IdeGYMServer.availability == AvailabilityStatus.DELETION_FAILED)
+        .values(availability=AvailabilityStatus.STOPPED, last_heartbeat_time=current_time_millis())
+        .returning(IdeGYMServer)
         .execution_options(populate_existing=True)
     )
-    server = (await db.execute(locked)).scalar_one()
-    if server.availability != AvailabilityStatus.DELETION_FAILED:
+    server = (await db.execute(query)).scalar_one_or_none()
+    if server is None:
         await db.commit()
-        return server
-    server.availability = AvailabilityStatus.STOPPED
-    server.last_heartbeat_time = current_time_millis()
+        return await db.get(IdeGYMServer, server_id, populate_existing=True)
+
     await subtract_resources_from_rule(db, server.client_name, server.cpu, server.ram)
     await db.commit()
     return server
 
 
 async def subtract_resources_from_rule(
-    db: AsyncSession, client_name: str, cpu_amount: float, ram_amount: float
+    db: AsyncSession, client_name: str, cpu_amount: Optional[float], ram_amount: Optional[float]
 ) -> None:
-    matching_rule = await find_matching_resource_limit_rule(db, client_name, for_update=True)
+    matching_rule = await find_matching_resource_limit_rule(db, client_name, lock_rule_set=True)
+    if not matching_rule:
+        return
 
-    if matching_rule:
-        matching_rule.used_cpu = max(0.0, matching_rule.used_cpu - cpu_amount)
-        matching_rule.used_ram = max(0.0, matching_rule.used_ram - ram_amount)
-        matching_rule.current_pods = max(0, matching_rule.current_pods - 1)
-        logger.info(
-            f"Subtracted {cpu_amount} CPU and {ram_amount} RAM from rule {matching_rule.client_name_regex}. "
-            f"New usage: {matching_rule.used_cpu}/{matching_rule.cpu_limit} CPU, "
-            f"{matching_rule.used_ram}/{matching_rule.ram_limit} RAM, "
-            f"{matching_rule.current_pods}/{matching_rule.pods_limit} pods"
+    # GREATEST skips a NULL argument, so a server row without cpu or ram must subtract 0, not clear the counter.
+    cpu_amount = cpu_amount or 0.0
+    ram_amount = ram_amount or 0.0
+    release = (
+        update(ResourceLimitRule)
+        .where(ResourceLimitRule.id == matching_rule.id)
+        .values(
+            used_cpu=func.greatest(0.0, ResourceLimitRule.used_cpu - cpu_amount),
+            used_ram=func.greatest(0.0, ResourceLimitRule.used_ram - ram_amount),
+            current_pods=func.greatest(0, ResourceLimitRule.current_pods - 1),
         )
+        .returning(ResourceLimitRule.used_cpu, ResourceLimitRule.used_ram, ResourceLimitRule.current_pods)
+        .execution_options(synchronize_session=False)
+    )
+    released = (await db.execute(release)).one()
+    _set_rule_usage(matching_rule, released)
+    logger.info(
+        f"Subtracted {cpu_amount} CPU and {ram_amount} RAM from rule {matching_rule.client_name_regex}. "
+        f"New usage: {matching_rule.used_cpu}/{matching_rule.cpu_limit} CPU, "
+        f"{matching_rule.used_ram}/{matching_rule.ram_limit} RAM, "
+        f"{matching_rule.current_pods}/{matching_rule.pods_limit} pods"
+    )
+
+
+def _set_rule_usage(rule: ResourceLimitRule, usage: Row[tuple[float, float, int]]) -> None:
+    """Align the in-session rule with the counters an ``UPDATE ... RETURNING`` wrote past the ORM."""
+    set_committed_value(rule, "used_cpu", usage.used_cpu)
+    set_committed_value(rule, "used_ram", usage.used_ram)
+    set_committed_value(rule, "current_pods", usage.current_pods)
 
 
 async def update_idegym_server_owner(db: AsyncSession, server_id: int, client_id: UUID) -> Optional[IdeGYMServer]:
@@ -875,14 +915,24 @@ async def update_resource_limit_rule(
     return rule
 
 
+async def lock_rule_set_shared(db: AsyncSession) -> None:
+    """Hold the rule set in shared mode until the transaction ends, before reserving or releasing quota.
+
+    Every reservation and release takes its locks in one order: this lock, then the server row it
+    moves, then the limit rule row it adjusts. It runs as a statement of its own, so the statements
+    after it read a snapshot taken after any rule edit in flight has committed.
+    """
+    await db.execute(select(func.pg_advisory_xact_lock_shared(RULE_SET_LOCK_ID)))
+
+
 async def lock_resource_limit_rules(db: AsyncSession) -> list[ResourceLimitRule]:
     """Take the rule set for this transaction: no quota is reserved or released until it ends.
 
     Every reservation and release holds the rule set lock in shared mode for its whole transaction
-    (:func:`find_matching_resource_limit_rule` with ``for_update``); taking it exclusively here waits
-    for those in flight to commit and holds back new ones until this transaction does. So the
-    servers read after this point are final, and a reservation that follows matches against the
-    rules as this transaction leaves them. The rows are locked too, so they read as current.
+    (:func:`lock_rule_set_shared`); taking it exclusively here waits for those in flight to commit
+    and holds back new ones until this transaction does. So the servers read after this point are
+    final, and a reservation that follows matches against the rules as this transaction leaves
+    them. The rows are locked too, so they read as current.
     """
     await db.execute(select(func.pg_advisory_xact_lock(RULE_SET_LOCK_ID)))
     result = await db.execute(select(ResourceLimitRule).order_by(ResourceLimitRule.id).with_for_update())
@@ -977,31 +1027,29 @@ async def delete_resource_limit_rule(db: AsyncSession, rule_id: int) -> bool:
 
 
 async def find_matching_resource_limit_rule(
-    db: AsyncSession, client_name: str, for_update: bool = False
+    db: AsyncSession, client_name: str, lock_rule_set: bool = False
 ) -> Optional[ResourceLimitRule]:
     """
     Return the highest-priority ResourceLimitRule whose regex matches client_name.
 
-    Uses PostgreSQL's ~ operator for regex matching and orders by priority descending
-    so that more specific rules win over the catch-all ".*" default.
-    Pass for_update=True to lock the selected row for a subsequent update.
+    Uses PostgreSQL's ~ operator for regex matching and orders by priority descending, then by id,
+    so that more specific rules win over the catch-all ".*" default and ties resolve the same way
+    every time.
 
-    With ``for_update`` the caller is about to reserve or release quota, so it first takes the rule
-    set lock in shared mode (see :func:`lock_resource_limit_rules`), in a statement of its own: the
-    match below then reads a snapshot taken after any rule edit in flight has committed. Row locks
-    alone are not enough, because a SELECT that waits on a locked row re-checks that row but does not
-    re-run its ORDER BY, and so would still pick the winner from the rules as they were before.
+    Pass ``lock_rule_set=True`` when about to reserve or release quota: the rule set lock is taken in
+    shared mode first (:func:`lock_rule_set_shared`), so the match reads the rules as the last edit
+    left them and no edit can outrank the rule before this transaction ends. The row itself is not
+    locked; the caller adjusts it with one conditional ``UPDATE``.
     """
     query = (
         select(ResourceLimitRule)
         .where(func.cast(client_name, Text).op("~")(ResourceLimitRule.client_name_regex))
-        .order_by(ResourceLimitRule.priority.desc())
+        .order_by(ResourceLimitRule.priority.desc(), ResourceLimitRule.id)
         .limit(1)
     )
 
-    if for_update:
-        await db.execute(select(func.pg_advisory_xact_lock_shared(RULE_SET_LOCK_ID)))
-        query = query.with_for_update()
+    if lock_rule_set:
+        await lock_rule_set_shared(db)
 
     result = await db.execute(query)
     return result.scalar_one_or_none()
@@ -1024,43 +1072,41 @@ async def check_resources_and_save_server(
     max_restarts: int = 0,
 ) -> Optional[IdeGYMServer]:
     """
-    Atomically check resource limits and create a new server record.
+    Atomically reserve quota on the matching ResourceLimitRule and create the server record.
 
-    Locks the matching ResourceLimitRule row with FOR UPDATE to serialize concurrent
-    start-server requests against the same rule, preventing over-provisioning.
+    The reservation is one conditional ``UPDATE ... WHERE used + request <= limit RETURNING``: an
+    ``UPDATE`` that waited on the rule row re-checks its ``WHERE`` against the committed row, so
+    concurrent callers never over-admit, and no Python round trip runs while the row is locked.
     Returns None if any resource limit (CPU, RAM, or pod count) would be exceeded.
     """
     async with db.begin():
-        matching_rule = await find_matching_resource_limit_rule(db, client_name, for_update=True)
+        matching_rule = await find_matching_resource_limit_rule(db, client_name, lock_rule_set=True)
 
         if not matching_rule:
             logger.error(f"No matching resource limit rule found for client {client_name}")
             return None
 
-        if matching_rule.used_cpu + cpu_request > matching_rule.cpu_limit:
-            logger.warning(
-                f"Client {client_name} has reached CPU limit: "
-                f"{matching_rule.used_cpu + cpu_request}/{matching_rule.cpu_limit}"
+        reservation = (
+            update(ResourceLimitRule)
+            .where(
+                ResourceLimitRule.id == matching_rule.id,
+                ResourceLimitRule.used_cpu + cpu_request <= ResourceLimitRule.cpu_limit,
+                ResourceLimitRule.used_ram + ram_request <= ResourceLimitRule.ram_limit,
+                ResourceLimitRule.current_pods + 1 <= ResourceLimitRule.pods_limit,
             )
-            return None
-
-        if matching_rule.used_ram + ram_request > matching_rule.ram_limit:
-            logger.warning(
-                f"Client {client_name} has reached RAM limit: "
-                f"{matching_rule.used_ram + ram_request}/{matching_rule.ram_limit}"
+            .values(
+                used_cpu=ResourceLimitRule.used_cpu + cpu_request,
+                used_ram=ResourceLimitRule.used_ram + ram_request,
+                current_pods=ResourceLimitRule.current_pods + 1,
             )
+            .returning(ResourceLimitRule.used_cpu, ResourceLimitRule.used_ram, ResourceLimitRule.current_pods)
+            .execution_options(synchronize_session=False)
+        )
+        reserved = (await db.execute(reservation)).one_or_none()
+        if reserved is None:
+            await _log_exhausted_limit(db, matching_rule.id, client_name, cpu_request, ram_request)
             return None
-
-        if matching_rule.current_pods + 1 > matching_rule.pods_limit:
-            logger.warning(
-                f"Client {client_name} has reached pod limit: "
-                f"{matching_rule.current_pods + 1}/{matching_rule.pods_limit}"
-            )
-            return None
-
-        matching_rule.used_cpu += cpu_request
-        matching_rule.used_ram += ram_request
-        matching_rule.current_pods += 1
+        _set_rule_usage(matching_rule, reserved)
 
         server = IdeGYMServer(
             client_id=client_id,
@@ -1091,6 +1137,24 @@ async def check_resources_and_save_server(
         f"{matching_rule.current_pods}/{matching_rule.pods_limit} pods"
     )
     return server
+
+
+async def _log_exhausted_limit(
+    db: AsyncSession, rule_id: int, client_name: str, cpu_request: float, ram_request: float
+) -> None:
+    """Re-read the rule after a refused reservation and log every limit the request would exceed."""
+    query = select(ResourceLimitRule).filter(ResourceLimitRule.id == rule_id).execution_options(populate_existing=True)
+    rule = (await db.execute(query)).scalar_one()
+    exceeded = []
+    if rule.used_cpu + cpu_request > rule.cpu_limit:
+        exceeded.append(f"CPU {rule.used_cpu + cpu_request}/{rule.cpu_limit}")
+    if rule.used_ram + ram_request > rule.ram_limit:
+        exceeded.append(f"RAM {rule.used_ram + ram_request}/{rule.ram_limit}")
+    if rule.current_pods + 1 > rule.pods_limit:
+        exceeded.append(f"pods {rule.current_pods + 1}/{rule.pods_limit}")
+    logger.warning(
+        f"Client {client_name} has reached the limit of rule {rule.client_name_regex}: {', '.join(exceeded)}"
+    )
 
 
 async def acquire_advisory_lock(db: AsyncSession, lock_id: int) -> bool:

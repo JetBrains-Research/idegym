@@ -6,6 +6,7 @@ is exercised faithfully.
 """
 
 import json
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ import pytest
 from idegym.api.orchestrator.clients import AvailabilityStatus
 from idegym.api.orchestrator.operations import AsyncOperationStatus, AsyncOperationType
 from idegym.api.status import Status
+from idegym.orchestrator.database import helpers
 from idegym.orchestrator.database.database import (
     check_resources_and_save_server,
     create_client,
@@ -62,6 +64,8 @@ from idegym.orchestrator.database.database import (
     update_resource_limit_rule,
 )
 from idegym.orchestrator.database.models import Client, IdeGYMServer, ResourceLimitRule
+from idegym.orchestrator.router import server as server_router
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 pytestmark = pytest.mark.integration
@@ -241,6 +245,42 @@ async def test_need_to_spin_up_nodes_zero_nodes(db: AsyncSession):
     """Clients with nodes_count=0 never need spin-up."""
     client = await _make_client(db, "zero")
     assert await need_to_spin_up_nodes(db, client.id) is False
+
+
+async def test_registering_a_client_locks_the_clients_table_only_for_nodes(db: AsyncSession, mocker):
+    statements: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    @asynccontextmanager
+    async def test_session():
+        yield db
+
+    mocker.patch.object(helpers, "get_db_session", test_session)
+    sync_engine = db.bind.sync_engine
+    event.listen(sync_engine, "before_cursor_execute", capture)
+    try:
+        client, spin_up = await helpers.safely_register_new_client_in_db(
+            name="no-nodes", nodes_count=0, namespace=_NAMESPACE
+        )
+        assert client.id is not None
+        assert spin_up is False
+        assert not any("LOCK TABLE" in statement for statement in statements)
+
+        statements.clear()
+        _, spin_up = await helpers.safely_register_new_client_in_db(
+            name="node-holder", nodes_count=2, namespace=_NAMESPACE
+        )
+        assert spin_up is True
+        assert any("LOCK TABLE clients IN EXCLUSIVE MODE" in statement for statement in statements)
+
+        _, spin_up = await helpers.safely_register_new_client_in_db(
+            name="node-holder", nodes_count=2, namespace=_NAMESPACE
+        )
+        assert spin_up is False
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", capture)
 
 
 async def test_need_to_release_nodes_last_client(db: AsyncSession):
@@ -429,6 +469,26 @@ async def test_update_idegym_server_heartbeat_releases_resources(db: AsyncSessio
     assert rule_after.current_pods == 0
 
 
+async def test_a_terminal_server_keeps_its_quota_released_once(db: AsyncSession):
+    rule = await _make_rule(db, ".*", pods=10, cpu=20.0, ram=40.0, priority=-1)
+    client = await _make_client(db)
+    server = await check_resources_and_save_server(
+        db, client.id, client.name, "stopped", _NAMESPACE, cpu_request=2.0, ram_request=4.0
+    )
+    await check_resources_and_save_server(
+        db, client.id, client.name, "bystander", _NAMESPACE, cpu_request=1.0, ram_request=1.0
+    )
+
+    await update_idegym_server_heartbeat(db, server.id, AvailabilityStatus.STOPPED)
+    killed = await update_idegym_server_heartbeat(db, server.id, AvailabilityStatus.KILLED)
+    revived = await update_idegym_server_heartbeat(db, server.id, AvailabilityStatus.ALIVE)
+
+    assert killed.availability == AvailabilityStatus.STOPPED
+    assert revived.availability == AvailabilityStatus.STOPPED
+    refreshed = await get_resource_limit_rule(db, rule.id)
+    assert (refreshed.current_pods, refreshed.used_cpu, refreshed.used_ram) == (1, 1.0, 1.0)
+
+
 async def test_update_idegym_server_heartbeat_returns_none_for_unknown(db: AsyncSession):
     assert await update_idegym_server_heartbeat(db, 99999) is None
 
@@ -550,6 +610,18 @@ async def test_subtract_resources_does_not_go_below_zero(db: AsyncSession):
     assert refreshed.current_pods == 0
 
 
+async def test_subtracting_a_server_without_cpu_or_ram_keeps_the_rest_of_the_usage(db: AsyncSession):
+    rule = await _make_rule(db, ".*", pods=10, cpu=20.0, ram=40.0, priority=-1)
+    rule.used_cpu, rule.used_ram, rule.current_pods = 8.0, 16.0, 2
+    await db.commit()
+
+    await subtract_resources_from_rule(db, "any-client", cpu_amount=None, ram_amount=None)
+    await db.commit()
+
+    refreshed = await get_resource_limit_rule(db, rule.id)
+    assert (refreshed.current_pods, refreshed.used_cpu, refreshed.used_ram) == (1, 8.0, 16.0)
+
+
 # ===========================================================================
 # Atomic resource check + server creation
 # ===========================================================================
@@ -642,6 +714,47 @@ async def test_find_matching_finished_server(db: AsyncSession):
 
     # Server should have been marked REUSED
     assert result.server.availability == AvailabilityStatus.REUSED
+
+
+async def test_a_stop_in_progress_cannot_hand_its_server_to_another_client(db: AsyncSession, mocker):
+    client = await _make_client(db)
+    await _make_rule(db)
+    server = await _make_server(db, client)
+    operation_id = (await save_async_operation(db, AsyncOperationType.STOP_SERVER, client.id, server.id, None)).id
+    reuse_during_delete = []
+
+    @asynccontextmanager
+    async def test_session():
+        yield db
+
+    async def delete_while_client_finishes_and_another_reuses(name, namespace):
+        await update_idegym_server_heartbeat(db, server.id, AvailabilityStatus.FINISHED)
+        reuse_during_delete.append(
+            await find_matching_finished_server(
+                db,
+                client_name=client.name,
+                server_name=None,
+                image_tag=_IMAGE,
+                container_runtime=_RUNTIME,
+                run_as_root=False,
+                server_kind="idegym",
+            )
+        )
+
+    mocker.patch.object(helpers, "get_db_session", test_session)
+    mocker.patch.object(server_router, "clean_up_server", delete_while_client_finishes_and_another_reuses)
+
+    await server_router._task_stop_server(
+        server_id=server.id,
+        server_generated_name=server.generated_name,
+        namespace=_NAMESPACE,
+        async_operation_id=operation_id,
+    )
+
+    assert reuse_during_delete[0].server is None
+    stopped = await get_idegym_server(db, server.id)
+    await db.refresh(stopped)
+    assert stopped.availability == AvailabilityStatus.STOPPED
 
 
 async def test_find_matching_finished_server_no_match(db: AsyncSession):

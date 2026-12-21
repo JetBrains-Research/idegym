@@ -38,6 +38,7 @@ from idegym.orchestrator.database.helpers import (
     find_matching_finished_server_in_db,
     get_owned_server,
     list_client_servers,
+    settle_server_deletion,
     update_operation_status,
     update_operation_with_error,
     update_server_owner,
@@ -541,7 +542,7 @@ async def _task_start_server(
         message = f"Error creating IdeGYM server for client ID {request.client_id} with tag {request.image_tag}"
         logger.exception(message)
 
-        await clean_kubernetes(request, server_generated_name)
+        deleted = await clean_kubernetes(request, server_generated_name)
 
         await update_operation_with_error(
             async_operation_id=async_operation_id,
@@ -553,20 +554,25 @@ async def _task_start_server(
         if server_id:
             await update_server_status(
                 server_id=server_id,
-                availability_status=AvailabilityStatus.FAILED_TO_START,
+                # A failed delete may leave the Deployment running, so keep the quota held.
+                availability_status=AvailabilityStatus.FAILED_TO_START
+                if deleted
+                else AvailabilityStatus.DELETION_FAILED,
             )
 
 
-async def clean_kubernetes(request, server_generated_name):
+async def clean_kubernetes(request, server_generated_name) -> bool:
     try:
         await clean_up_server(name=server_generated_name, namespace=request.namespace)
         logger.info(
             f"Deleted k8s resources for IdeGYM server {server_generated_name} in namespace {request.namespace} after startup failure"
         )
+        return True
     except Exception as k8s_e:  # noqa: BLE001  # best-effort k8s cleanup after startup failure
         logger.warning(
             f"Failed to delete k8s resources for {server_generated_name} during cleanup after startup failure: {k8s_e}"
         )
+        return False
 
 
 @handle_async_task_exceptions(
@@ -579,19 +585,30 @@ async def _task_stop_server(
     namespace: str,
     async_operation_id: int,
 ):
-    await update_operation_status(
-        async_operation_id=async_operation_id,
-        async_operation_status=AsyncOperationStatus.IN_PROGRESS,
-        orchestrator_pod=env.get("__POD_NAME"),
-    )
+    try:
+        await update_operation_status(
+            async_operation_id=async_operation_id,
+            async_operation_status=AsyncOperationStatus.IN_PROGRESS,
+            orchestrator_pod=env.get("__POD_NAME"),
+        )
+    except Exception:
+        logger.warning(
+            f"Could not mark operation {async_operation_id} IN_PROGRESS; deleting {server_generated_name} anyway",
+            exc_info=True,
+        )
+    # DELETION_FAILED takes the row out of the reuse pool before the delete starts and keeps its quota, so
+    # a concurrent finish and reuse cannot claim a server that is being deleted. STOPPED is written only
+    # after the delete succeeds, and only from DELETION_FAILED, so it can never overwrite a claimed row;
+    # a failed delete leaves the row DELETION_FAILED for the watcher to settle.
     await update_server_status(
         server_id=server_id,
-        availability_status=AvailabilityStatus.STOPPED,
+        availability_status=AvailabilityStatus.DELETION_FAILED,
     )
     await clean_up_server(
         name=server_generated_name,
         namespace=namespace,
     )
+    await settle_server_deletion(server_id=server_id)
     await update_operation_status(
         async_operation_id=async_operation_id,
         async_operation_status=AsyncOperationStatus.SUCCEEDED,

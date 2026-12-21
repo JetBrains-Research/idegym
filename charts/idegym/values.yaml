@@ -27,6 +27,11 @@ deployment:
       recycle: ""
       prePing: true
     maxOverflow: ""
+    # Per-connection PostgreSQL timeouts in milliseconds; empty keeps the application default
+    # (lock 10000, statement 30000, idle in transaction 60000), 0 disables the timeout.
+    lockTimeoutMs: ""
+    statementTimeoutMs: ""
+    idleInTransactionTimeoutMs: ""
   resources: { }
   securityContext: { }
   serviceAccount:
@@ -71,6 +76,13 @@ watcher:
       recycle: ""
       prePing: true
     maxOverflow: ""
+    # Per-connection PostgreSQL timeouts in milliseconds; empty keeps the application default
+    # (lock 10000, statement 30000, idle in transaction 60000), 0 disables the timeout.
+    lockTimeoutMs: ""
+    statementTimeoutMs: ""
+    # The cleanup pass keeps a transaction open across Kubernetes calls while it holds its advisory
+    # lock, so an idle-in-transaction timeout would kill the session and drop the lock mid-pass.
+    idleInTransactionTimeoutMs: "0"
   resources: { }
   securityContext: { }
   serviceAccount:
