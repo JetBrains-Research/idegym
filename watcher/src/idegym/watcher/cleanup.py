@@ -267,4 +267,7 @@ async def cleanup_inactive_pods(watcher_config: WatcherConfig):
             except Exception:
                 logger.exception("Error during cleanup operations")
             finally:
+                # A failed statement leaves the transaction aborted, and the unlock would fail in it,
+                # leaving the lock held by the pooled connection.
+                await db.rollback()
                 await release_advisory_lock(db, CLEANUP_ADVISORY_LOCK_ID)
