@@ -186,6 +186,9 @@ class AsyncOperation(Base):
     finished_at = Column(BigInteger, nullable=True)
     payloads_expired_at = Column(BigInteger, nullable=True)
 
+    idempotency_key = Column(Text, nullable=True)
+    request_hash = Column(Text, nullable=True)
+
     __table_args__ = (
         Index(
             "ix_async_operations_terminal_finished",
@@ -198,5 +201,13 @@ class AsyncOperation(Base):
             "finished_at",
             "id",
             postgresql_where=text(f"{TERMINAL_OPERATION_PREDICATE} AND payloads_expired_at IS NULL"),
+        ),
+        # Migration 007 spells out the same predicate; ON CONFLICT names it to infer this index.
+        Index(
+            "uq_async_operations_client_idempotency_key",
+            "client_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
     )

@@ -29,6 +29,7 @@ from opentelemetry.instrumentation.asyncpg import AsyncPGInstrumentor
 from opentelemetry.instrumentation.psycopg2 import Psycopg2Instrumentor
 from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 from sqlalchemy import Row, Text, func, literal, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.ext.asyncio import async_sessionmaker as AsyncSessionMaker
@@ -42,9 +43,10 @@ SessionFactory: Optional[AsyncSessionMaker[AsyncSession]] = None
 # exclusive while rules are created, edited, or deleted, or their counters rebuilt. The other
 # advisory locks in use are MIGRATION_LOCK_ID (42239) and the watcher's cleanup lock (16082).
 RULE_SET_LOCK_ID = 51307
-# Must exceed the combined 30min statement_timeout of migration 006's two CONCURRENTLY index builds,
-# or the timeout releases the migration lock while an uncancellable build keeps running.
-MIGRATION_TIMEOUT_SECONDS = 65 * 60.0
+# Must exceed the combined 30min statement_timeout of the CONCURRENTLY index builds one upgrade can run
+# (two in migration 006, one in 007), or the timeout releases the migration lock while an
+# uncancellable build keeps running.
+MIGRATION_TIMEOUT_SECONDS = 95 * 60.0
 
 # A server's CPU, RAM, and pod slot are counted against its limit rule from the moment it is saved
 # until it enters one of these states. FINISHED keeps its share, since a finished server stays
@@ -754,6 +756,8 @@ async def save_async_operation(
     client_id: Optional[UUID] = None,
     server_id: Optional[int] = None,
     request: Optional[Any] = None,
+    idempotency_key: Optional[str] = None,
+    request_hash: Optional[str] = None,
 ) -> AsyncOperation:
     async_operation = AsyncOperation(
         request_type=str(async_operation_type),
@@ -761,10 +765,60 @@ async def save_async_operation(
         client_id=client_id,
         server_id=server_id,
         request=serialize_as_json_string(request),
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
     )
     db.add(async_operation)
     await db.commit()
     return async_operation
+
+
+async def save_async_operation_once(
+    db: AsyncSession,
+    async_operation_type: AsyncOperationType,
+    client_id: UUID,
+    idempotency_key: str,
+    request_hash: str,
+    server_id: Optional[int] = None,
+    request: Optional[Any] = None,
+) -> tuple[AsyncOperation, bool]:
+    """Save the operation unless the client already saved one under ``idempotency_key``.
+
+    Returns the operation and whether this call created it. A concurrent call with the same key
+    waits on the unique index until the first one commits or rolls back, so exactly one creates
+    the row. The existing row is returned as it is: the caller compares its ``request_hash`` to
+    tell a retry from a key reused for a different request.
+    """
+    insert_operation = (
+        insert(AsyncOperation)
+        .values(
+            request_type=str(async_operation_type),
+            status=AsyncOperationStatus.SCHEDULED,
+            client_id=client_id,
+            server_id=server_id,
+            request=serialize_as_json_string(request),
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+        )
+        .on_conflict_do_nothing(
+            index_elements=[AsyncOperation.client_id, AsyncOperation.idempotency_key],
+            index_where=AsyncOperation.idempotency_key.isnot(None),
+        )
+        .returning(AsyncOperation)
+    )
+    existing_operation = select(AsyncOperation).filter(
+        AsyncOperation.client_id == client_id, AsyncOperation.idempotency_key == idempotency_key
+    )
+    # Retention can delete the conflicting row between the two statements; the next insert then succeeds.
+    while True:
+        created = (await db.execute(insert_operation)).scalar_one_or_none()
+        if created is not None:
+            await db.commit()
+            return created, True
+        existing = (await db.execute(existing_operation)).scalar_one_or_none()
+        if existing is not None:
+            await db.commit()
+            return existing, False
 
 
 async def update_async_operation(

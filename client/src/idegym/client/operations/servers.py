@@ -1,9 +1,10 @@
+import hashlib
 import math
 import time
 from asyncio import sleep
 from http import HTTPStatus
 from typing import Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from idegym.api.capabilities import CapabilitiesResponse
 from idegym.api.orchestrator.servers import (
@@ -46,7 +47,12 @@ from idegym.api.type import (
     KubernetesObjectName,
     OCIImageName,
 )
-from idegym.client.exceptions import IdeGYMBusyError, IdeGYMTimeoutError, raise_for_error_response
+from idegym.client.exceptions import (
+    IdeGYMBusyError,
+    IdeGYMConnectionError,
+    IdeGYMTimeoutError,
+    raise_for_error_response,
+)
 from idegym.client.operations.project import ProjectOperations
 from idegym.client.operations.utils import HTTPUtils, PollingConfig
 from idegym.utils.logging import get_logger
@@ -99,6 +105,7 @@ class ServerOperations:
         max_restarts: int = 0,
         labels: Optional[KubernetesLabels] = None,
         annotations: Optional[KubernetesAnnotations] = None,
+        idempotency_key: Optional[str] = None,
     ) -> StartServerResponse | ErrorResponse:
         client_id = self._utils.validate_client_id(client_id)
         namespace = self._utils.validate_namespace(namespace)
@@ -108,6 +115,9 @@ class ServerOperations:
         start_time = time.time()
         attempts = 0
         rate_limited: Optional[ErrorResponse] = None
+        # A failed start stays recorded under its key, so each 429 re-attempt needs a new one, while a
+        # re-POST after a lost connection reuses the key and finds the operation the first POST created.
+        idempotency_key = idempotency_key or uuid4().hex
 
         while True:
             elapsed_time = time.time() - start_time
@@ -144,10 +154,20 @@ class ServerOperations:
                 max_restarts=max_restarts,
                 labels=labels or {},
                 annotations=annotations or {},
+                idempotency_key=idempotency_key if attempts == 0 else self._re_attempt_key(idempotency_key, attempts),
             )
-            response_raw = await self._utils.make_request(
-                "POST", "/api/idegym-servers", request, request_timeout=remaining_time
-            )
+            try:
+                response_raw = await self._utils.make_request(
+                    "POST", "/api/idegym-servers", request, request_timeout=remaining_time
+                )
+            except IdeGYMConnectionError as e:
+                if time.time() - start_time + retry_delay_in_seconds >= client_deadline:
+                    raise
+                logger.warning(
+                    f"Connection error while starting the server ({e}). Retrying in {retry_delay_in_seconds} seconds..."
+                )
+                await sleep(retry_delay_in_seconds)
+                continue
             response: StartServerResponse | ErrorResponse = self._utils.parse_response(
                 response_raw=response_raw, model_class=StartServerResponse
             )
@@ -190,6 +210,11 @@ class ServerOperations:
                     await sleep(retry_delay_in_seconds)
                 else:
                     return response
+
+    @staticmethod
+    def _re_attempt_key(idempotency_key: str, attempts: int) -> str:
+        # A digest keeps the key within the request's length limit and clear of keys the caller chose itself.
+        return hashlib.sha256(f"{idempotency_key}\0{attempts}".encode()).hexdigest()
 
     @staticmethod
     def _still_rate_limited(response: ErrorResponse, attempts: int, timeout_in_seconds: float) -> IdeGYMBusyError:

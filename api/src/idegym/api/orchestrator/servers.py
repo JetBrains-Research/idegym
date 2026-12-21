@@ -256,6 +256,20 @@ class StartServerRequest(BaseModel):
         ),
         examples=[0, 3],
     )
+    idempotency_key: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description=(
+            "Makes a retried start safe: a repeated request from the same client with the same key "
+            "returns the operation the first one created instead of starting a second server. The "
+            "same key with a different request body is rejected with 409. The key names the "
+            "operation, not its outcome: retrying a failed start under the same key returns that "
+            "failed operation, so use a new key to try again. A key becomes reusable once retention "
+            "deletes its operation. Not part of the reuse match or the snapshot hash."
+        ),
+        examples=["3f2b8c1e-run-42-task-7"],
+    )
 
     @field_validator("labels")
     @classmethod

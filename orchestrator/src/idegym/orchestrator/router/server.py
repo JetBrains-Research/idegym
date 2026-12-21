@@ -34,6 +34,7 @@ from idegym.backend.utils.kubernetes_client import (
 from idegym.orchestrator.database.helpers import (
     check_resources_and_save_server_in_db,
     create_async_operation,
+    create_async_operation_once,
     extend_server_keepalive,
     find_matching_finished_server_in_db,
     get_owned_server,
@@ -114,9 +115,27 @@ async def start_server_with_config(
     config: Config,
 ) -> StartServerResponse:
     logger.info(f"Received start request for {request.image_tag} for client ID {request.client_id}")
-    async_operation_id = await create_async_operation(
-        async_operation_type=AsyncOperationType.START_SERVER, client_id=request.client_id, request=request
-    )
+    if request.idempotency_key is None:
+        async_operation_id = await create_async_operation(
+            async_operation_type=AsyncOperationType.START_SERVER, client_id=request.client_id, request=request
+        )
+    else:
+        async_operation_id, created = await create_async_operation_once(
+            async_operation_type=AsyncOperationType.START_SERVER,
+            client_id=request.client_id,
+            request=request,
+            idempotency_key=request.idempotency_key,
+        )
+        if not created:
+            logger.info(
+                f"Start request for client ID {request.client_id} repeats idempotency key "
+                f"{request.idempotency_key!r}; returning operation {async_operation_id}"
+            )
+            return StartServerResponse(
+                namespace=request.namespace,
+                client_id=request.client_id,
+                operation_id=async_operation_id,
+            )
     asyncio.create_task(
         _task_start_server(
             config=config,

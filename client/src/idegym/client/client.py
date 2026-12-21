@@ -457,6 +457,7 @@ class IdeGYMClient:
         max_restarts: int = 0,
         labels: Optional[KubernetesLabels] = None,
         annotations: Optional[KubernetesAnnotations] = None,
+        idempotency_key: Optional[str] = None,
     ) -> IdeGYMServer:
         """
         Start an IdeGYM server and return an :class:`IdeGYMServer` handle.
@@ -491,6 +492,7 @@ class IdeGYMClient:
             max_restarts=max_restarts,
             labels=labels,
             annotations=annotations,
+            idempotency_key=idempotency_key,
         )
 
         server_response = raise_for_error_response(server_response, f"Starting server {server_name}")

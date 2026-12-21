@@ -190,6 +190,14 @@ client polls for the result with backoff, but never sleeps past its deadline: th
 made at the deadline itself, so a server that became ready shortly before it is still returned
 rather than left running unclaimed. `restart_server` uses the same deadline.
 
+`start_server` takes an optional `idempotency_key`; without one it generates a fresh key per call.
+The first request sends the key as is. Each re-attempt after a `429` sends `<key>-<n>`, because
+a quota-rejected start still counts as that key's operation and a new attempt needs a new key.
+After a connection error the client waits `retry_delay_in_seconds` and sends the same key again, so
+a start the orchestrator already accepted is not duplicated; if that wait would not fit in the
+deadline, the error is raised. A timeout is not retried. See
+[async operations](/architecture/operations#idempotency-key) for the semantics.
+
 When the wait does expire, the error says what the pod was doing, so a slow pull is not mistaken
 for a broken health endpoint:
 

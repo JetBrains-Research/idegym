@@ -74,7 +74,8 @@ flowchart TB
 - **Forwarding** — proxy HTTP, MCP, and WebSocket requests from clients into the right
   server pod, and **persist** every request/response for offline reward computation.
 - **Async operations** — long-running calls return an operation ID the client polls to
-  completion; this keeps connections short and the API responsive.
+  completion; this keeps connections short and the API responsive. How they run, and what
+  survives a restart, is described in [async operations](/architecture/operations).
 - **Snapshots** — on GKE, prepare and restore pod snapshots to skip cold-start work.
 
 ## Key building blocks
