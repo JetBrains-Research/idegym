@@ -240,6 +240,23 @@ to a `<name>_with_config` twin holding the actual logic. The MCP tools in
 HTTP, so they have no `Request` to inject — a handler that reaches for the config itself is
 unreachable from MCP. `start_server` / `start_server_with_config` is the model.
 
+### Async operations
+
+Every 202 endpoint creates its row with `create_async_operation(_once)`, which commits the claim
+in the same `INSERT` (`new_lease`), and starts the work with `submit_operation(op_id, type,
+coroutine)`; never a bare `asyncio.create_task`, or the operation has no lease and is stranded
+if its process dies. Every status write of a running operation goes through the
+`database/helpers.py` wrappers, which fence it on the task's claim (owner and attempt); a task
+that lost its lease gets `LeaseLostError` and stops without writing. A type may call
+`@resumes(...)` only if running it twice is safe: the handler must adopt what the earlier
+attempt left (Deployment, server row, quota reservation) rather than create it again, and
+`on_abandon` must undo what the type's own failure path undoes. An unregistered type is failed
+when its process dies, never replayed. Errors reach `handle_async_task_exceptions`, which calls
+`retry_later` before writing `FAILED` or touching Kubernetes: a transient error must leave the
+objects a retry builds on in place. Do not hold a database session across a Kubernetes call.
+Queue metrics live in the watcher (`operation_metrics.py`) and read the table; do not add
+in-process counters in the orchestrator, which cannot see other processes.
+
 ### Dashboard actions
 
 The orchestrator authenticates nobody, so every state-changing dashboard route lives in

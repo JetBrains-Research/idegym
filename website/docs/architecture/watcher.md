@@ -229,6 +229,38 @@ and both indexes. Payloads already cleared stay `NULL`, so an older reader sees 
 missing result. Deleted records cannot be restored. See [Database
 Rollback](/reference/database_rollback).
 
+## Operation queue metrics
+
+After the retention step, each cleanup pass reads the state of `async_operations` and exports it
+through OpenTelemetry. The numbers come from the database, so every watcher replica reports the
+same queue and a dashboard should read one of them (or take a `max`).
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `idegym_operations_active` | `request_type`, `status` (`SCHEDULED`, `IN_PROGRESS`) | Operations waiting for or holding a lease |
+| `idegym_operations_oldest_active_age` | `request_type` | Age in seconds of the oldest operation that has not finished |
+| `idegym_operations_expired_leases` | `request_type` | Active operations whose lease ran out and that no orchestrator has reclaimed |
+| `idegym_operations_retrying` | `request_type` | Active operations claimed more than once |
+| `idegym_operations_failed_total` | `request_type` | Operations that ended `FAILED` since the watcher started |
+| `idegym_operations_retries_total` | `request_type` | Claims beyond the first of operations that finished since the watcher started |
+
+A nonzero `expired_leases` is normal for up to `lease_ttl` after an orchestrator stops. If it
+stays up, no orchestrator is reclaiming: the watcher logs a warning once two consecutive passes
+see it. The counters start from zero when the watcher starts, so use `increase()` or `rate()`.
+A failure to collect the metrics is logged and does not stop the cleanup pass.
+
+Example alerts to adapt:
+
+```yaml
+- alert: OperationLeasesNotReclaimed
+  expr: max(idegym_operations_expired_leases) > 0
+  for: 5m
+- alert: OperationQueueStalled
+  expr: max(idegym_operations_oldest_active_age) > 3600
+- alert: OperationsFailing
+  expr: sum(increase(idegym_operations_failed_total[15m])) > 0
+```
+
 ## Restart budget
 
 The crash policy is **per-server**: `StartServerRequest.max_restarts` (default `0` = fail
