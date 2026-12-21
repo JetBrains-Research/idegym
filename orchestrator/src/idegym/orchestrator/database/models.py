@@ -27,6 +27,14 @@ TERMINAL_OPERATION_PREDICATE = "status IN ({}) AND finished_at IS NOT NULL".form
     ", ".join(f"'{status}'" for status in TERMINAL_OPERATION_STATUSES)
 )
 
+ACTIVE_OPERATION_STATUSES: tuple[AsyncOperationStatus, ...] = (
+    AsyncOperationStatus.SCHEDULED,
+    AsyncOperationStatus.IN_PROGRESS,
+)
+
+# Inlined for the same reason; migration 008 spells it out for ix_async_operations_active_lease.
+ACTIVE_OPERATION_PREDICATE = "status IN ({})".format(", ".join(f"'{status}'" for status in ACTIVE_OPERATION_STATUSES))
+
 
 class Base(AsyncAttrs, DeclarativeBase):
     pass
@@ -189,6 +197,15 @@ class AsyncOperation(Base):
     idempotency_key = Column(Text, nullable=True)
     request_hash = Column(Text, nullable=True)
 
+    # Claims so far; each claim increments it, so (lease_owner, attempts) fences off a superseded owner.
+    # 0 with a NULL lease marks a row the previous release wrote, which is never claimed.
+    attempts = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    lease_owner = Column(Text, nullable=True)
+    # Epoch millis after which any orchestrator process may claim the operation again.
+    lease_expires_at = Column(BigInteger, nullable=True)
+    deadline_at = Column(BigInteger, nullable=True)
+    last_error = Column(Text, nullable=True)
+
     __table_args__ = (
         Index(
             "ix_async_operations_terminal_finished",
@@ -209,5 +226,10 @@ class AsyncOperation(Base):
             "idempotency_key",
             unique=True,
             postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+        Index(
+            "ix_async_operations_active_lease",
+            "lease_expires_at",
+            postgresql_where=text(ACTIVE_OPERATION_PREDICATE),
         ),
     )

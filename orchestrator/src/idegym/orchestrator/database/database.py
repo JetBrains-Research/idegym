@@ -10,7 +10,10 @@ from idegym.api.orchestrator.operations import AsyncOperationStatus, AsyncOperat
 from idegym.api.orchestrator.snapshots import SnapshotPipelineJob
 from idegym.api.status import Status
 from idegym.api.type import Duration
+from idegym.orchestrator.database.claims import LeaseLostError
 from idegym.orchestrator.database.models import (
+    ACTIVE_OPERATION_PREDICATE,
+    TERMINAL_OPERATION_PREDICATE,
     AsyncOperation,
     AvailabilityStatus,
     Client,
@@ -44,9 +47,9 @@ SessionFactory: Optional[AsyncSessionMaker[AsyncSession]] = None
 # advisory locks in use are MIGRATION_LOCK_ID (42239) and the watcher's cleanup lock (16082).
 RULE_SET_LOCK_ID = 51307
 # Must exceed the combined 30min statement_timeout of the CONCURRENTLY index builds one upgrade can run
-# (two in migration 006, one in 007), or the timeout releases the migration lock while an
+# (two in migration 006, one each in 007 and 008), or the timeout releases the migration lock while an
 # uncancellable build keeps running.
-MIGRATION_TIMEOUT_SECONDS = 95 * 60.0
+MIGRATION_TIMEOUT_SECONDS = 125 * 60.0
 
 # A server's CPU, RAM, and pod slot are counted against its limit rule from the moment it is saved
 # until it enters one of these states. FINISHED keeps its share, since a finished server stays
@@ -65,6 +68,20 @@ QUOTA_RELEASING_STATUSES = frozenset(
 class ClientNodes(NamedTuple):
     name: str
     nodes: int
+
+
+class OperationQueueStats(NamedTuple):
+    request_type: str
+    scheduled: int
+    in_progress: int
+    # Age of the oldest SCHEDULED or IN_PROGRESS operation; 0 when there is none.
+    oldest_active_ms: int
+    expired_leases: int
+    # Active operations claimed more than once.
+    retrying: int
+    failed_since: int
+    # Claims beyond the first, of the operations that reached a terminal status since the cutoff.
+    retries_since: int
 
 
 def connect_db_engine(db_url: str, config: SQLAlchemyConfig) -> AsyncEngine:
@@ -711,11 +728,55 @@ def _set_rule_usage(rule: ResourceLimitRule, usage: Row[tuple[float, float, int]
     set_committed_value(rule, "current_pods", usage.current_pods)
 
 
-async def update_idegym_server_owner(db: AsyncSession, server_id: int, client_id: UUID) -> Optional[IdeGYMServer]:
-    """Hand a reused server to a new client, clearing the previous owner's keepalive hold."""
+async def _link_operation_to_server(
+    db: AsyncSession,
+    async_operation_id: int,
+    server_id: int,
+    lease_owner: Optional[str],
+    attempt: Optional[int],
+) -> None:
+    """Record the server an operation created or reused, in the caller's transaction.
+
+    Fenced on the claim when one is given, and refused when the operation already has a server, so
+    a superseded attempt cannot attach a second server. Raises :class:`LeaseLostError` instead, and
+    the caller's transaction must roll back with it.
+    """
+    conditions = [AsyncOperation.id == async_operation_id, AsyncOperation.server_id.is_(None)]
+    if lease_owner is not None:
+        conditions += [AsyncOperation.lease_owner == lease_owner, AsyncOperation.attempts == attempt]
+    linked = await db.execute(
+        update(AsyncOperation).where(*conditions).values(server_id=server_id).returning(AsyncOperation.id)
+    )
+    if linked.scalar_one_or_none() is None:
+        raise LeaseLostError(
+            f"Operation {async_operation_id} is no longer held by {lease_owner} at attempt {attempt}, "
+            f"or already has a server; not linking server {server_id}"
+        )
+
+
+async def update_idegym_server_owner(
+    db: AsyncSession,
+    server_id: int,
+    client_id: UUID,
+    async_operation_id: Optional[int] = None,
+    lease_owner: Optional[str] = None,
+    attempt: Optional[int] = None,
+) -> Optional[IdeGYMServer]:
+    """Hand a reused server to a new client, clearing the previous owner's keepalive hold.
+
+    With ``async_operation_id``, the operation is linked to the server in the same transaction; see
+    :func:`_link_operation_to_server` for when that raises :class:`LeaseLostError`.
+    """
     server = await get_idegym_server(db, server_id)
     if not server:
         return None
+
+    if async_operation_id is not None:
+        try:
+            await _link_operation_to_server(db, async_operation_id, server_id, lease_owner, attempt)
+        except LeaseLostError:
+            await db.rollback()
+            raise
 
     server.client_id = client_id
     server.keepalive_until = None
@@ -758,7 +819,11 @@ async def save_async_operation(
     request: Optional[Any] = None,
     idempotency_key: Optional[str] = None,
     request_hash: Optional[str] = None,
+    lease_owner: Optional[str] = None,
+    lease_expires_at: Optional[int] = None,
+    deadline_at: Optional[int] = None,
 ) -> AsyncOperation:
+    """Save a SCHEDULED operation; with ``lease_owner``, already claimed by it as attempt 1."""
     async_operation = AsyncOperation(
         request_type=str(async_operation_type),
         status=AsyncOperationStatus.SCHEDULED,
@@ -767,6 +832,10 @@ async def save_async_operation(
         request=serialize_as_json_string(request),
         idempotency_key=idempotency_key,
         request_hash=request_hash,
+        attempts=1 if lease_owner is not None else 0,
+        lease_owner=lease_owner,
+        lease_expires_at=lease_expires_at,
+        deadline_at=deadline_at,
     )
     db.add(async_operation)
     await db.commit()
@@ -781,6 +850,9 @@ async def save_async_operation_once(
     request_hash: str,
     server_id: Optional[int] = None,
     request: Optional[Any] = None,
+    lease_owner: Optional[str] = None,
+    lease_expires_at: Optional[int] = None,
+    deadline_at: Optional[int] = None,
 ) -> tuple[AsyncOperation, bool]:
     """Save the operation unless the client already saved one under ``idempotency_key``.
 
@@ -788,6 +860,9 @@ async def save_async_operation_once(
     waits on the unique index until the first one commits or rolls back, so exactly one creates
     the row. The existing row is returned as it is: the caller compares its ``request_hash`` to
     tell a retry from a key reused for a different request.
+
+    A created operation is claimed by ``lease_owner`` as attempt 1 when one is given; an existing
+    one keeps its own claim.
     """
     insert_operation = (
         insert(AsyncOperation)
@@ -799,6 +874,10 @@ async def save_async_operation_once(
             request=serialize_as_json_string(request),
             idempotency_key=idempotency_key,
             request_hash=request_hash,
+            attempts=1 if lease_owner is not None else 0,
+            lease_owner=lease_owner,
+            lease_expires_at=lease_expires_at,
+            deadline_at=deadline_at,
         )
         .on_conflict_do_nothing(
             index_elements=[AsyncOperation.client_id, AsyncOperation.idempotency_key],
@@ -827,8 +906,17 @@ async def update_async_operation(
     async_operation_status: str,
     orchestrator_pod: Optional[str] = None,
     result: Optional[Any] = None,
+    lease_owner: Optional[str] = None,
+    attempt: Optional[int] = None,
 ) -> Optional[AsyncOperation]:
+    """Move an operation to ``async_operation_status``.
+
+    Given a ``lease_owner`` and ``attempt``, the write is fenced on that claim: when another claim
+    has superseded it, nothing changes and ``None`` is returned, as for an unknown operation.
+    """
     query = select(AsyncOperation).filter(AsyncOperation.id == async_operation_id).with_for_update()
+    if lease_owner is not None:
+        query = query.filter(AsyncOperation.lease_owner == lease_owner, AsyncOperation.attempts == attempt)
     result_query = await db.execute(query)
     async_operation = result_query.scalar_one_or_none()
     if not async_operation:
@@ -852,6 +940,131 @@ async def update_async_operation(
 
     await db.commit()
     return async_operation
+
+
+async def renew_operation_leases(db: AsyncSession, owner: str, operation_ids: Collection[int], until: int) -> set[int]:
+    """Extend ``owner``'s leases on ``operation_ids`` to ``until``; returns the ids it still holds.
+
+    An id missing from the result was claimed by another process, deferred, or has finished.
+    """
+    if not operation_ids:
+        return set()
+    query = (
+        update(AsyncOperation)
+        .where(
+            AsyncOperation.id.in_(list(operation_ids)),
+            AsyncOperation.lease_owner == owner,
+            text(ACTIVE_OPERATION_PREDICATE),
+        )
+        .values(lease_expires_at=until)
+        .returning(AsyncOperation.id)
+    )
+    renewed = set((await db.execute(query)).scalars().all())
+    await db.commit()
+    return renewed
+
+
+async def claim_expired_operations(
+    db: AsyncSession, owner: str, now: int, until: int, limit: int
+) -> list[AsyncOperation]:
+    """Claim up to ``limit`` active operations whose lease expired before ``now``, oldest lease first.
+
+    Each claimed row gets ``owner``, a lease until ``until``, and one more attempt, which fences off
+    its previous owner. ``orchestrator_pod`` still names the process that last ran it. SKIP LOCKED
+    lets concurrent claimers take disjoint rows. Rows without a lease are never claimed.
+    """
+    # A CTE with FOR UPDATE is never inlined, so the candidates are selected and locked exactly once.
+    candidates = (
+        select(AsyncOperation.id)
+        .where(text(ACTIVE_OPERATION_PREDICATE), AsyncOperation.lease_expires_at < now)
+        .order_by(AsyncOperation.lease_expires_at)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+        .cte("candidates")
+    )
+    query = (
+        update(AsyncOperation)
+        .where(AsyncOperation.id.in_(select(candidates.c.id)))
+        .values(lease_owner=owner, lease_expires_at=until, attempts=AsyncOperation.attempts + 1)
+        .returning(AsyncOperation)
+        .execution_options(populate_existing=True)
+    )
+    claimed = list((await db.execute(query)).scalars().all())
+    await db.commit()
+    return claimed
+
+
+async def defer_operation(
+    db: AsyncSession, operation_id: int, owner: str, attempt: int, retry_at: int, error: str
+) -> bool:
+    """Hand a claimed operation back for any process to claim again from ``retry_at``.
+
+    Fenced on the claim; returns whether it still held. The owner is cleared, so neither its lease
+    renewal nor its shutdown release can cut the wait short.
+    """
+    query = (
+        update(AsyncOperation)
+        .where(
+            AsyncOperation.id == operation_id,
+            AsyncOperation.lease_owner == owner,
+            AsyncOperation.attempts == attempt,
+            text(ACTIVE_OPERATION_PREDICATE),
+        )
+        .values(lease_owner=None, lease_expires_at=retry_at, last_error=error)
+        .returning(AsyncOperation.id)
+    )
+    deferred = (await db.execute(query)).scalar_one_or_none() is not None
+    await db.commit()
+    return deferred
+
+
+async def release_operation_leases(db: AsyncSession, owner: str, now: int) -> int:
+    """Expire every active lease ``owner`` holds at ``now``, so other processes claim them at once."""
+    query = update(AsyncOperation).where(
+        AsyncOperation.lease_owner == owner,
+        AsyncOperation.lease_expires_at > now,
+        text(ACTIVE_OPERATION_PREDICATE),
+    )
+    released = (await db.execute(query.values(lease_expires_at=now))).rowcount or 0
+    await db.commit()
+    return released
+
+
+# Active rows come through ix_async_operations_active_lease and recently finished ones through
+# ix_async_operations_terminal_finished, so both predicates are inlined as their indexes spell them.
+_OPERATION_QUEUE_STATS = text(
+    f"""
+    SELECT
+        request_type,
+        count(*) FILTER (WHERE status = 'SCHEDULED') AS scheduled,
+        count(*) FILTER (WHERE status = 'IN_PROGRESS') AS in_progress,
+        coalesce(greatest(0, :now - min(scheduled_at) FILTER (WHERE {ACTIVE_OPERATION_PREDICATE})), 0)
+            AS oldest_active_ms,
+        count(*) FILTER (WHERE {ACTIVE_OPERATION_PREDICATE} AND lease_expires_at < :now) AS expired_leases,
+        count(*) FILTER (WHERE {ACTIVE_OPERATION_PREDICATE} AND attempts > 1) AS retrying,
+        count(*) FILTER (
+            WHERE status = 'FAILED' AND finished_at > :finished_since AND finished_at <= :now
+        ) AS failed_since,
+        coalesce(sum(attempts - 1) FILTER (
+            WHERE {TERMINAL_OPERATION_PREDICATE} AND attempts > 1
+            AND finished_at > :finished_since AND finished_at <= :now
+        ), 0) AS retries_since
+    FROM async_operations
+    WHERE {ACTIVE_OPERATION_PREDICATE}
+        OR ({TERMINAL_OPERATION_PREDICATE} AND finished_at > :finished_since AND finished_at <= :now)
+    GROUP BY request_type
+    ORDER BY request_type
+    """
+)
+
+
+async def operation_queue_stats(db: AsyncSession, now: int, finished_since: int) -> list[OperationQueueStats]:
+    """Per request type, the active operations at ``now`` and what finished in ``(finished_since, now]``.
+
+    Runs in the caller's transaction. Types with neither are left out.
+    """
+    rows = await db.execute(_OPERATION_QUEUE_STATS, {"now": now, "finished_since": finished_since})
+    return [OperationQueueStats(*row) for row in rows]
 
 
 async def get_job_status(db: AsyncSession, job_name: str) -> Optional[JobStatusRecord]:
@@ -1124,6 +1337,9 @@ async def check_resources_and_save_server(
     service_port: int = 80,
     snapshot_id: Optional[str] = None,
     max_restarts: int = 0,
+    async_operation_id: Optional[int] = None,
+    lease_owner: Optional[str] = None,
+    attempt: Optional[int] = None,
 ) -> Optional[IdeGYMServer]:
     """
     Atomically reserve quota on the matching ResourceLimitRule and create the server record.
@@ -1132,6 +1348,11 @@ async def check_resources_and_save_server(
     ``UPDATE`` that waited on the rule row re-checks its ``WHERE`` against the committed row, so
     concurrent callers never over-admit, and no Python round trip runs while the row is locked.
     Returns None if any resource limit (CPU, RAM, or pod count) would be exceeded.
+
+    With ``async_operation_id``, the operation is linked to the new server in the same transaction,
+    so a resumed operation finds the server its earlier attempt reserved. If the link is refused
+    (see :func:`_link_operation_to_server`), :class:`LeaseLostError` propagates and neither the
+    reservation nor the server is kept.
     """
     async with db.begin():
         matching_rule = await find_matching_resource_limit_rule(db, client_name, lock_rule_set=True)
@@ -1182,6 +1403,9 @@ async def check_resources_and_save_server(
         server.generated_name = f"{server_name}-{server.id}"
         # Mirror the pod's idegym.jetbrains.com/snapshot-id label: the restored-from id, or own name when fresh.
         server.snapshot_id = snapshot_id or server.generated_name
+
+        if async_operation_id is not None:
+            await _link_operation_to_server(db, async_operation_id, server.id, lease_owner, attempt)
 
         # Transaction commits on context exit; rolls back on exception.
     logger.info(
@@ -1461,7 +1685,9 @@ async def mark_stale_async_operations_as_finished(
     Mark IN_PROGRESS operations that started more than stale_inprogress ago as FINISHED_BY_WATCHER.
 
     This handles cases where the orchestrator restarted mid-operation and the task
-    will never complete on its own. Returns the number of updated rows.
+    will never complete on its own. Only operations without a lease qualify, i.e. those the
+    release before leases wrote: a leased operation is reclaimed or failed by the orchestrators.
+    Returns the number of updated rows.
     """
     try:
         stale_inprogress_ms = int(stale_inprogress.total_seconds() * 1000)
@@ -1470,6 +1696,7 @@ async def mark_stale_async_operations_as_finished(
             .where(
                 AsyncOperation.started_at < (current_time - stale_inprogress_ms),
                 AsyncOperation.status == AsyncOperationStatus.IN_PROGRESS,
+                AsyncOperation.lease_expires_at.is_(None),
             )
             .values(status=AsyncOperationStatus.FINISHED_BY_WATCHER, finished_at=current_time)
         )
