@@ -24,6 +24,7 @@ from idegym.orchestrator.database.models import AvailabilityStatus, JobStatusRec
 from idegym.orchestrator.nodes_holder import change_number_of_spun_nodes
 from idegym.utils.logging import get_logger
 from idegym.watcher.crash_detector import detect_crashed_servers
+from idegym.watcher.operation_metrics import record_operation_metrics
 from idegym.watcher.reconcile import reconcile_rule_usage, reconcile_sandboxes
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -209,6 +210,7 @@ async def perform_cleanup_operations(
     if usage_reconcile_enabled:
         await _reconcile(db, "rule usage", reconcile_rule_usage(db))
     await cleanup_requests(db, current_time, requests_stale)
+    await record_operation_metrics(db, current_time)
     await check_orphaned_builds(db)
 
 

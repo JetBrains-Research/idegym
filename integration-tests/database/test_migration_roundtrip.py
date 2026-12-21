@@ -40,6 +40,7 @@ TABLES_BY_REVISION = {
     "005": set(),
     "006": set(),
     "007": set(),
+    "008": set(),
 }
 
 # Columns revision 003 adds, and whose data its downgrade deliberately discards.
@@ -68,9 +69,15 @@ COLUMNS_ADDED_BY_007 = {
     "async_operations": {"idempotency_key", "request_hash"},
 }
 
+# Same for 008, which stores each operation's lease, attempts and deadline.
+COLUMNS_ADDED_BY_008 = {
+    "async_operations": {"attempts", "lease_owner", "lease_expires_at", "deadline_at", "last_error"},
+}
+
 RETENTION_INDEXES = ("ix_async_operations_terminal_finished", "ix_async_operations_payload_retention")
 IDEMPOTENCY_INDEX = "uq_async_operations_client_idempotency_key"
-ASYNC_OPERATION_INDEXES = (*RETENTION_INDEXES, IDEMPOTENCY_INDEX)
+LEASE_INDEX = "ix_async_operations_active_lease"
+ASYNC_OPERATION_INDEXES = (*RETENTION_INDEXES, IDEMPOTENCY_INDEX, LEASE_INDEX)
 
 
 @pytest.fixture
@@ -208,6 +215,14 @@ async def seed_revision_007(engine: AsyncEngine) -> None:
     await execute(engine, "UPDATE async_operations SET idempotency_key = 'retry-1', request_hash = 'hash'")
 
 
+async def seed_revision_008(engine: AsyncEngine) -> None:
+    await execute(
+        engine,
+        "UPDATE async_operations SET attempts = 2, lease_owner = 'pod-a:1', lease_expires_at = 5,"
+        " deadline_at = 6, last_error = 'timed out'",
+    )
+
+
 SEEDS = {
     "001": seed_revision_001,
     "002": seed_revision_002,
@@ -216,6 +231,7 @@ SEEDS = {
     "005": seed_revision_005,
     "006": seed_revision_006,
     "007": seed_revision_007,
+    "008": seed_revision_008,
 }
 
 
@@ -227,7 +243,9 @@ async def test_round_trip_through_every_revision(manager: MigrationManager):
     """
     engine = manager.engine
     chain = manager.revision_chain()
-    assert chain == ["001", "002", "003", "004", "005", "006", "007"], "update this test's per-revision expectations"
+    assert chain == ["001", "002", "003", "004", "005", "006", "007", "008"], (
+        "update this test's per-revision expectations"
+    )
 
     expected_tables: set[str] = set()
     for revision in chain:
@@ -245,6 +263,7 @@ async def test_round_trip_through_every_revision(manager: MigrationManager):
         COLUMNS_ADDED_BY_005,
         COLUMNS_ADDED_BY_006,
         COLUMNS_ADDED_BY_007,
+        COLUMNS_ADDED_BY_008,
     ):
         for table, columns in added.items():
             assert columns <= await column_names(engine, table)
@@ -266,7 +285,32 @@ async def test_round_trip_through_every_revision(manager: MigrationManager):
 
 
 async def test_downgrading_only_the_last_revision_preserves_rows(manager: MigrationManager):
-    """head -> 006, the one-release rollback: rows survive, only the idempotency keys and their index go.
+    """head -> 007, the one-release rollback: rows survive, only the lease state and its index go.
+
+    Upgrading again gives the row attempts = 0 and no lease, as for a row the previous release wrote.
+    """
+    engine = manager.engine
+    await manager.migrate_to("heads")
+    for seed in SEEDS.values():
+        await seed(engine)
+    assert set(await index_definitions(engine)) == set(ASYNC_OPERATION_INDEXES)
+
+    plan = await manager.migrate_to("007", allow_downgrade=True)
+    assert plan.revisions == ("008",)
+    assert await manager.get_current_revision() == "007"
+    for table, columns in COLUMNS_ADDED_BY_008.items():
+        assert not columns & await column_names(engine, table)
+    assert set(await index_definitions(engine)) == {*RETENTION_INDEXES, IDEMPOTENCY_INDEX}
+    assert await scalar(engine, "SELECT count(*) FROM async_operations") == 1
+    assert await scalar(engine, "SELECT idempotency_key FROM async_operations") == "retry-1"
+
+    await manager.migrate_to("heads")
+    assert await scalar(engine, "SELECT attempts FROM async_operations") == 0
+    assert await scalar(engine, "SELECT lease_expires_at FROM async_operations") is None
+
+
+async def test_downgrading_past_revision_007_preserves_rows(manager: MigrationManager):
+    """head -> 006: rows survive, only the lease state, the idempotency keys, and their indexes go.
 
     Upgrading again brings the columns back empty, and a second row with the key the seeded row
     had is then accepted, since nothing remembers it.
@@ -278,10 +322,11 @@ async def test_downgrading_only_the_last_revision_preserves_rows(manager: Migrat
     assert set(await index_definitions(engine)) == set(ASYNC_OPERATION_INDEXES)
 
     plan = await manager.migrate_to("006", allow_downgrade=True)
-    assert plan.revisions == ("007",)
+    assert plan.revisions == ("008", "007")
     assert await manager.get_current_revision() == "006"
-    for table, columns in COLUMNS_ADDED_BY_007.items():
-        assert not columns & await column_names(engine, table)
+    for added in (COLUMNS_ADDED_BY_007, COLUMNS_ADDED_BY_008):
+        for table, columns in added.items():
+            assert not columns & await column_names(engine, table)
     assert set(await index_definitions(engine)) == set(RETENTION_INDEXES)
     assert await scalar(engine, "SELECT count(*) FROM async_operations") == 1
     assert await scalar(engine, "SELECT payloads_expired_at FROM async_operations") == 4
@@ -297,7 +342,7 @@ async def test_downgrading_only_the_last_revision_preserves_rows(manager: Migrat
 
 
 async def test_downgrading_past_revision_006_preserves_rows(manager: MigrationManager):
-    """head -> 005: rows survive, only the expiry marker, the idempotency keys, and their indexes go.
+    """head -> 005: rows survive, only the expiry marker, the idempotency keys, the lease state, and their indexes go.
 
     Upgrading again brings the columns back empty, since the downgrade discards the markers.
     """
@@ -308,10 +353,12 @@ async def test_downgrading_past_revision_006_preserves_rows(manager: MigrationMa
     assert set(await index_definitions(engine)) == set(ASYNC_OPERATION_INDEXES)
 
     plan = await manager.migrate_to("005", allow_downgrade=True)
-    assert plan.revisions == ("007", "006")
+    assert plan.revisions == ("008", "007", "006")
     assert await manager.get_current_revision() == "005"
-    for table, columns in (COLUMNS_ADDED_BY_006 | COLUMNS_ADDED_BY_007).items():
-        assert not columns & await column_names(engine, table)
+    # Not a dict union: the three share a table key, so | would keep only the last one's columns.
+    for added in (COLUMNS_ADDED_BY_006, COLUMNS_ADDED_BY_007, COLUMNS_ADDED_BY_008):
+        for table, columns in added.items():
+            assert not columns & await column_names(engine, table)
     assert await index_definitions(engine) == {}
     assert await scalar(engine, "SELECT count(*) FROM async_operations") == 1
     assert await scalar(engine, "SELECT count(*) FROM servers") == 1
@@ -324,7 +371,7 @@ async def test_downgrading_past_revision_006_preserves_rows(manager: MigrationMa
 
 
 async def test_async_operation_indexes_match_the_orm_models(manager: MigrationManager):
-    """006_up.sql, 007_up.sql, and ``models.py`` build the same partial indexes.
+    """006_up.sql, 007_up.sql, 008_up.sql, and ``models.py`` build the same partial indexes.
 
     The rest of the suite gets its indexes from the models, so a predicate that drifted in
     the SQL would leave production without the index the retention queries were tested on,
@@ -336,6 +383,7 @@ async def test_async_operation_indexes_match_the_orm_models(manager: MigrationMa
     assert "WHERE" in migrated["ix_async_operations_terminal_finished"]
     assert "payloads_expired_at IS NULL" in migrated["ix_async_operations_payload_retention"]
     assert "UNIQUE" in migrated[IDEMPOTENCY_INDEX]
+    assert "WHERE" in migrated[LEASE_INDEX]
 
     for index in ASYNC_OPERATION_INDEXES:
         await execute(engine, f"DROP INDEX {index}")
@@ -371,7 +419,7 @@ async def test_an_invalid_leftover_index_stops_the_upgrade(manager: MigrationMan
 
     await execute_outside_transaction(engine, "DROP INDEX CONCURRENTLY IF EXISTS ix_async_operations_terminal_finished")
     await manager.migrate_to("heads")
-    assert await manager.get_current_revision() == "007"
+    assert await manager.get_current_revision() == "008"
     assert set(await index_definitions(engine)) == set(ASYNC_OPERATION_INDEXES)
     assert await scalar(engine, "SELECT count(*) FROM async_operations") == 2
 
@@ -398,8 +446,35 @@ async def test_an_invalid_leftover_idempotency_index_stops_the_upgrade(manager: 
 
     await execute_outside_transaction(engine, f"DROP INDEX CONCURRENTLY IF EXISTS {IDEMPOTENCY_INDEX}")
     await manager.migrate_to("heads")
-    assert await manager.get_current_revision() == "007"
+    assert await manager.get_current_revision() == "008"
     assert "idempotency_key IS NOT NULL" in (await index_definitions(engine))[IDEMPOTENCY_INDEX]
+
+
+async def test_an_invalid_leftover_lease_index_stops_the_upgrade(manager: MigrationManager):
+    """Same for 008: an INVALID index would leave every reclaim scan without it.
+
+    The upgrade stays on 007 with the columns already added, and goes through once the
+    index is dropped as the error says.
+    """
+    engine = manager.engine
+    await manager.migrate_to("007")
+    await seed_revision_001(engine)
+    await execute(engine, "INSERT INTO async_operations (request_type) VALUES ('START_SERVER')")
+    with pytest.raises(DBAPIError):
+        await execute_outside_transaction(
+            engine, f"CREATE UNIQUE INDEX CONCURRENTLY {LEASE_INDEX} ON async_operations (request_type)"
+        )
+
+    with pytest.raises(MigrationError, match=f"{LEASE_INDEX} is missing or invalid"):
+        await manager.migrate_to("heads")
+    assert await manager.get_current_revision() == "007"
+    assert COLUMNS_ADDED_BY_008["async_operations"] <= await column_names(engine, "async_operations")
+
+    await execute_outside_transaction(engine, f"DROP INDEX CONCURRENTLY IF EXISTS {LEASE_INDEX}")
+    await manager.migrate_to("heads")
+    assert await manager.get_current_revision() == "008"
+    assert "lease_expires_at" in (await index_definitions(engine))[LEASE_INDEX]
+    assert await scalar(engine, "SELECT count(*) FROM async_operations WHERE attempts = 0") == 2
 
 
 async def test_downgrading_past_revision_003_preserves_rows(manager: MigrationManager):

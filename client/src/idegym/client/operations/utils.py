@@ -45,7 +45,12 @@ class PollingConfig(BaseModel):
 _FINAL_POLL_ALLOWANCE_IN_SEC = 10.0
 
 _ENDED_STATUSES = frozenset(
-    {AsyncOperationStatus.SUCCEEDED, AsyncOperationStatus.FAILED, AsyncOperationStatus.CANCELLED}
+    {
+        AsyncOperationStatus.SUCCEEDED,
+        AsyncOperationStatus.FAILED,
+        AsyncOperationStatus.CANCELLED,
+        AsyncOperationStatus.FINISHED_BY_WATCHER,
+    }
 )
 
 S = TypeVar("S", bound=BaseModel)
@@ -248,7 +253,11 @@ class HTTPUtils:
                             result=full_status.result, short_status=short_status, response_model=success_response_model
                         )
 
-                    if short_status in (AsyncOperationStatus.FAILED, AsyncOperationStatus.CANCELLED):
+                    if short_status in (
+                        AsyncOperationStatus.FAILED,
+                        AsyncOperationStatus.CANCELLED,
+                        AsyncOperationStatus.FINISHED_BY_WATCHER,
+                    ):
                         logger.debug(
                             f"Async operation {operation_id} ended with status {short_status}. "
                             f"Full details: {full_status.result}"

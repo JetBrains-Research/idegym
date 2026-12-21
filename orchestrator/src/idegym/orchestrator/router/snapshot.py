@@ -27,6 +27,7 @@ from idegym.orchestrator.database.helpers import (
     update_operation_with_error,
     validate_server,
 )
+from idegym.orchestrator.operation_queue import submit_operation
 from idegym.orchestrator.pod_snapshot import PodSnapshotService
 from idegym.orchestrator.snapshot_pipeline import (
     compute_hash_for_start_request,
@@ -75,7 +76,9 @@ async def create_snapshot(request: CreateSnapshotRequest, low_level_request: Req
         request=request,
     )
 
-    asyncio.create_task(
+    submit_operation(
+        async_operation_id,
+        AsyncOperationType.SNAPSHOT_SERVER,
         _task_create_snapshot(
             config=config,
             server_id=server.id,
@@ -83,7 +86,7 @@ async def create_snapshot(request: CreateSnapshotRequest, low_level_request: Req
             snapshot_name=server.snapshot_name,
             namespace=request.namespace,
             async_operation_id=async_operation_id,
-        )
+        ),
     )
 
     return CreateSnapshotResponse(

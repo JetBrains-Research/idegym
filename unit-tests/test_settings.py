@@ -75,6 +75,12 @@ HYDRA_DEFAULTS: dict[str, Any] = {
     "orchestrator.node_pool.enabled": False,
     "orchestrator.node_pool.preference_weight": 100,
     "orchestrator.node_pool.taint_key": "jetbrains.com/idegym",
+    "orchestrator.operations.deadline": "0:30:00",
+    "orchestrator.operations.lease_ttl": "0:01:00",
+    "orchestrator.operations.max_attempts": 3,
+    "orchestrator.operations.poll_interval": "0:00:15",
+    "orchestrator.operations.reclaim_batch_size": 20,
+    "orchestrator.operations.retry_backoff": "0:00:10",
     "orchestrator.pod_snapshot.completion_timeout": "0:02:00",
     "orchestrator.pod_snapshot.enabled": False,
     "orchestrator.pod_snapshot.poll_interval": "0:00:02",
@@ -196,6 +202,12 @@ ENVIRONMENT_VARIABLES: dict[str, list[str]] = {
     "orchestrator.node_pool.enabled": ["IDEGYM_NODE_POOL_ENABLED"],
     "orchestrator.node_pool.preference_weight": ["IDEGYM_NODE_POOL_PREFERENCE_WEIGHT"],
     "orchestrator.node_pool.taint_key": ["IDEGYM_NODE_POOL_TAINT_KEY"],
+    "orchestrator.operations.deadline": ["IDEGYM_OPERATIONS_DEADLINE"],
+    "orchestrator.operations.lease_ttl": ["IDEGYM_OPERATIONS_LEASE_TTL"],
+    "orchestrator.operations.max_attempts": ["IDEGYM_OPERATIONS_MAX_ATTEMPTS"],
+    "orchestrator.operations.poll_interval": ["IDEGYM_OPERATIONS_POLL_INTERVAL"],
+    "orchestrator.operations.reclaim_batch_size": ["IDEGYM_OPERATIONS_RECLAIM_BATCH_SIZE"],
+    "orchestrator.operations.retry_backoff": ["IDEGYM_OPERATIONS_RETRY_BACKOFF"],
     "orchestrator.pod_snapshot.completion_timeout": ["IDEGYM_POD_SNAPSHOT_COMPLETION_TIMEOUT"],
     "orchestrator.pod_snapshot.enabled": ["IDEGYM_POD_SNAPSHOT_ENABLED"],
     "orchestrator.pod_snapshot.poll_interval": ["IDEGYM_POD_SNAPSHOT_POLL_INTERVAL"],
@@ -291,6 +303,7 @@ SAMPLES = {
         "PT10M",
         Duration(minutes=10),
     ),
+    "IDEGYM_OPERATIONS_LEASE_TTL": ("orchestrator.operations.lease_ttl", "PT2M", Duration(minutes=2)),
     "IDEGYM_DATABASE_PASSWORD": ("orchestrator.database.password", "hunter2", SecretStr("hunter2")),
     "IDEGYM_DATABASE_SCHEMA_REVISION": ("orchestrator.database.schema_revision", "003", "003"),
     "IDEGYM_WATCHER_INACTIVE_TIMEOUT": ("watcher.inactive_timeout", "PT20M", Duration(minutes=20)),
@@ -552,3 +565,11 @@ def test_every_field_is_environment_overridable():
 )
 def test_previously_unbound_fields_now_read_the_environment(variable: str, path: str, value: str, expected: Any):
     assert resolve(path, load_config(ALL_SECTIONS, source={variable: value})) == expected
+
+
+def test_a_poll_interval_longer_than_half_the_lease_ttl_is_rejected():
+    """One renewal arriving a poll late must still find the lease alive, or a healthy process loses it."""
+    with raises(ValidationError, match="poll_interval"):
+        load_config(ALL_SECTIONS, source={"IDEGYM_OPERATIONS_POLL_INTERVAL": "PT31S"})
+    operations = load_config(ALL_SECTIONS, source={"IDEGYM_OPERATIONS_POLL_INTERVAL": "PT30S"}).orchestrator.operations
+    assert operations.poll_interval == Duration(seconds=30)
