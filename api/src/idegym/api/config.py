@@ -581,6 +581,26 @@ class WatcherConfig(ConfigModel):
         ge=Duration(0),
         default=Duration(milliseconds=100),
     )
+    orphan_reconcile_enabled: bool = Field(
+        description=(
+            "Delete sandbox Deployments and Services no live server row owns, settle DELETION_FAILED servers whose "
+            "Deployment is gone, and mark live servers whose Deployment is gone KILLED"
+        ),
+        default=True,
+    )
+    orphan_grace: Duration = Field(
+        description=(
+            "How long a Deployment or Service must exist, and a server row must have kept its status, before the "
+            "two sides disagreeing counts as an orphan"
+        ),
+        ge=Duration(0),
+        default=Duration(minutes=2),
+    )
+    reconcile_batch_size: int = Field(description="Most orphan repairs one watcher tick makes", ge=1, default=100)
+    usage_reconcile_enabled: bool = Field(
+        description="Recount every resource limit rule's usage counters from the servers table each tick",
+        default=True,
+    )
 
 
 class OrchestratorConfig(ConfigModel):

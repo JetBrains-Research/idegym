@@ -1,4 +1,5 @@
 import asyncio
+import os
 import random
 import time
 
@@ -6,15 +7,12 @@ from idegym.api.config import WatcherConfig
 from idegym.api.status import Status
 from idegym.api.type import Duration
 from idegym.backend.utils.image_builder.status import get_build_status
-from idegym.backend.utils.kubernetes_client import (
-    are_any_pods_alive,
-    clean_up_server,
-)
+from idegym.backend.utils.kubernetes_client import clean_up_server
 from idegym.backend.utils.utils import log_exceptions
+from idegym.orchestrator.database import database
 from idegym.orchestrator.database.database import (
     acquire_advisory_lock,
     get_clients_by_status,
-    get_db_session,
     get_idegym_servers_by_status,
     mark_stale_async_operations_as_finished,
     release_advisory_lock,
@@ -26,26 +24,14 @@ from idegym.orchestrator.database.models import AvailabilityStatus, JobStatusRec
 from idegym.orchestrator.nodes_holder import change_number_of_spun_nodes
 from idegym.utils.logging import get_logger
 from idegym.watcher.crash_detector import detect_crashed_servers
+from idegym.watcher.reconcile import reconcile_rule_usage, reconcile_sandboxes
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = get_logger(__name__)
 
 CLEANUP_ADVISORY_LOCK_ID = 16082
-
-
-async def _handle_server_deletion_failure(db: AsyncSession, server_id, generated_name, namespace):
-    """
-    Determine the resulting status after a failed Kubernetes deletion attempt.
-    Sets DELETION_FAILED if pods are still alive, CRASHED if they have already gone.
-    """
-    any_pods_alive = await are_any_pods_alive(f"app={generated_name}", namespace)
-    if any_pods_alive:
-        await update_idegym_server_heartbeat(db, server_id, AvailabilityStatus.DELETION_FAILED)
-        logger.info(f"Updated IdeGYM server {generated_name} status to DELETION_FAILED")
-    else:
-        await update_idegym_server_heartbeat(db, server_id, AvailabilityStatus.CRASHED)
-        logger.info(f"Updated IdeGYM server {generated_name} status to CRASHED")
+DEFAULT_ORPHAN_GRACE = Duration(minutes=2)
 
 
 @log_exceptions("Error cleaning up servers", logger, swallow=True)
@@ -56,6 +42,7 @@ async def cleanup_servers(db: AsyncSession, current_time: int, inactive_timeout:
     """
     statuses = {AvailabilityStatus.ALIVE, AvailabilityStatus.FINISHED, AvailabilityStatus.REUSED}
     servers = await get_idegym_servers_by_status(db, statuses)
+    await db.commit()  # Release the read transaction before the Kubernetes calls below.
     logger.debug(f"Found {len(servers)} IdeGYM servers in database with availability in {statuses}")
 
     for server in servers:
@@ -91,8 +78,15 @@ async def cleanup_servers(db: AsyncSession, current_time: int, inactive_timeout:
                 await update_idegym_server_heartbeat(db, server.id, AvailabilityStatus.KILLED)
                 logger.info(f"Updated IdeGYM server {server.generated_name} status to KILLED")
             except Exception:
+                # Whatever went wrong, the pods may still exist. DELETION_FAILED keeps the quota counted
+                # until reconciliation sees the Deployment gone.
                 logger.exception(f"Error removing IdeGYM server {server.generated_name}")
-                await _handle_server_deletion_failure(db, server.id, server.generated_name, server.namespace)
+                try:
+                    await db.rollback()
+                    await update_idegym_server_heartbeat(db, server.id, AvailabilityStatus.DELETION_FAILED)
+                    logger.info(f"Updated IdeGYM server {server.generated_name} status to DELETION_FAILED")
+                except Exception:
+                    logger.exception(f"Error recording the failed deletion of IdeGYM server {server.generated_name}")
 
 
 @log_exceptions("Error cleaning up clients", logger, swallow=True)
@@ -181,6 +175,15 @@ async def check_orphaned_builds(db: AsyncSession):
             logger.exception(f"Error checking status for job '{job_name}'")
 
 
+async def _reconcile(db: AsyncSession, what: str, step):
+    # Reconciliation must never stop the request and build cleanup that follows it.
+    try:
+        await step
+    except Exception:
+        logger.exception(f"Error reconciling {what}")
+        await db.rollback()
+
+
 async def perform_cleanup_operations(
     db: AsyncSession,
     current_time: int,
@@ -188,6 +191,11 @@ async def perform_cleanup_operations(
     finished_timeout: Duration,
     requests_stale: Duration,
     crash_detection_enabled: bool = True,
+    namespace: str = "idegym",
+    orphan_reconcile_enabled: bool = True,
+    orphan_grace: Duration = DEFAULT_ORPHAN_GRACE,
+    reconcile_batch_size: int = 100,
+    usage_reconcile_enabled: bool = True,
 ):
     # TODO: Parallelize these operations, but be aware of database sessions
     if crash_detection_enabled:
@@ -196,6 +204,10 @@ async def perform_cleanup_operations(
     await cleanup_servers(
         db, current_time=current_time, inactive_timeout=inactive_timeout, finished_timeout=finished_timeout
     )
+    if orphan_reconcile_enabled:
+        await _reconcile(db, "sandboxes", reconcile_sandboxes(db, {namespace}, orphan_grace, reconcile_batch_size))
+    if usage_reconcile_enabled:
+        await _reconcile(db, "rule usage", reconcile_rule_usage(db))
     await cleanup_requests(db, current_time, requests_stale)
     await check_orphaned_builds(db)
 
@@ -224,7 +236,12 @@ async def cleanup_inactive_pods(watcher_config: WatcherConfig):
 
         current_time = int(time.time() * 1000)
 
-        async with get_db_session() as db:
+        # The advisory lock belongs to a connection, and every step commits. Pin the session to one
+        # connection, or a commit would hand it back to the pool and drop the lock mid-pass.
+        async with (
+            database.SessionFactory.kw["bind"].connect() as connection,
+            AsyncSession(bind=connection, expire_on_commit=False, autoflush=False) as db,
+        ):
             lock_acquired = await acquire_advisory_lock(db, CLEANUP_ADVISORY_LOCK_ID)
 
             if not lock_acquired:
@@ -240,9 +257,17 @@ async def cleanup_inactive_pods(watcher_config: WatcherConfig):
                     watcher_config.finished_timeout,
                     watcher_config.request_stale,
                     crash_detection_enabled=watcher_config.crash_detection_enabled,
+                    namespace=os.environ.get("__NAMESPACE", "idegym"),
+                    orphan_reconcile_enabled=watcher_config.orphan_reconcile_enabled,
+                    orphan_grace=watcher_config.orphan_grace,
+                    reconcile_batch_size=watcher_config.reconcile_batch_size,
+                    usage_reconcile_enabled=watcher_config.usage_reconcile_enabled,
                 )
                 logger.info("Completed cleanup operations")
             except Exception:
                 logger.exception("Error during cleanup operations")
             finally:
+                # A failed statement leaves the transaction aborted, and the unlock would fail in it,
+                # leaving the lock held by the pooled connection.
+                await db.rollback()
                 await release_advisory_lock(db, CLEANUP_ADVISORY_LOCK_ID)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 from idegym.api.orchestrator.clients import AvailabilityStatus
-from idegym.orchestrator.dashboard_health import GRACE_MS, find_orphans, quota_drift
+from idegym.orchestrator.dashboard_health import GRACE_MS, find_orphan_services, find_orphans, quota_drift
 from idegym.orchestrator.database.database import RuleUsage
 
 NOW = 1_800_000_000_000
@@ -42,10 +42,10 @@ def _server(
     )
 
 
-def _orphans(deployments: dict[str, list[Any]], servers: list[Any]) -> list[tuple[str, str]]:
+def _orphans(deployments: dict[str, list[Any]], servers: list[Any], **grace: int) -> list[tuple[str, str]]:
     by_name = {server.generated_name: server for server in servers}
     live = [server for server in servers if server.availability in {"ALIVE", "REUSED", "FINISHED"}]
-    return [(orphan.name, orphan.problem) for orphan in find_orphans(deployments, by_name, live, now_ms=NOW)]
+    return [(orphan.name, orphan.problem) for orphan in find_orphans(deployments, by_name, live, now_ms=NOW, **grace)]
 
 
 def test_matching_counters_are_consistent():
@@ -119,3 +119,44 @@ def test_healthy_servers_produce_no_orphans():
     deployments = {"idegym": [_deployment("srv-1"), _deployment("srv-2")]}
 
     assert _orphans(deployments, servers) == []
+
+
+def test_a_shorter_grace_reports_what_the_default_still_waits_for():
+    deployments = {"idegym": [_deployment("young", created_ms=NOW - 30_000)]}
+    servers = [_server("starting", created_at=NOW - 30_000)]
+
+    assert _orphans(deployments, servers) == []
+    assert _orphans(deployments, servers, grace_ms=10_000) == [
+        ("young", "No server row owns this Deployment"),
+        ("starting", "The server is ALIVE, but it has no Deployment"),
+    ]
+
+
+def _service_orphans(services: dict[str, list[Any]], deployments: dict[str, list[Any]], **grace: int) -> list[str]:
+    return [orphan.name for orphan in find_orphan_services(services, deployments, now_ms=NOW, **grace)]
+
+
+def test_a_service_without_its_deployment_is_an_orphan():
+    (orphan,) = find_orphan_services({"idegym": [_deployment("srv-1")]}, {"idegym": []}, now_ms=NOW)
+
+    assert (orphan.namespace, orphan.name, orphan.problem) == ("idegym", "srv-1", "No Deployment owns this Service")
+    assert orphan.service is not None and orphan.deployment is None and orphan.server is None
+
+
+def test_a_service_whose_deployment_exists_is_not_an_orphan():
+    assert _service_orphans({"idegym": [_deployment("srv-1")]}, {"idegym": [_deployment("srv-1")]}) == []
+
+
+def test_a_service_is_matched_to_a_deployment_in_its_own_namespace_only():
+    assert _service_orphans({"a": [_deployment("srv-1")]}, {"a": [], "b": [_deployment("srv-1")]}) == ["srv-1"]
+
+
+def test_new_and_deleting_services_are_skipped():
+    services = {"idegym": [_deployment("new", created_ms=NOW - 1000), _deployment("leaving", deleting=True)]}
+
+    assert _service_orphans(services, {"idegym": []}) == []
+    assert _service_orphans(services, {"idegym": []}, grace_ms=500) == ["new"]
+
+
+def test_services_in_a_namespace_whose_deployments_were_not_listed_are_not_orphans():
+    assert _service_orphans({"restricted": [_deployment("srv-1")]}, {}) == []
