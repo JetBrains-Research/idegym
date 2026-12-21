@@ -66,6 +66,15 @@ async def test_the_final_poll_at_the_deadline_is_the_last() -> None:
     assert len(polls) == 2
 
 
+async def test_a_poll_finished_by_the_watcher_ends_the_wait_at_once() -> None:
+    utils, polls = _polling_utils([_status("FINISHED_BY_WATCHER", result="reaped")])
+
+    result = await utils.wait_for_async_operation_to_end(operation_id=1, polling_config=_polling(3600, 3600))
+
+    assert result == "reaped"
+    assert len(polls) == 1
+
+
 async def test_a_hanging_poll_is_bounded_past_the_deadline(mocker) -> None:
     mocker.patch.object(utils_module, "_FINAL_POLL_ALLOWANCE_IN_SEC", 0.1)
 
