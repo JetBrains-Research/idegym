@@ -8,9 +8,11 @@ purely at the database layer.
 
 import asyncio
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from idegym.api.config import WatcherConfig
 from idegym.api.exceptions import ResourceDeletionFailedException
 from idegym.api.orchestrator.clients import AvailabilityStatus
 from idegym.api.orchestrator.operations import AsyncOperationStatus, AsyncOperationType
@@ -19,8 +21,10 @@ from idegym.api.type import Duration
 from idegym.orchestrator.database.database import extend_idegym_server_keepalive
 from idegym.orchestrator.database.models import AsyncOperation, Client, IdeGYMServer, JobStatusRecord
 from idegym.watcher.cleanup import (
+    CLEANUP_ADVISORY_LOCK_ID,
     check_orphaned_builds,
     cleanup_clients,
+    cleanup_inactive_pods,
     cleanup_requests,
     cleanup_servers,
     perform_cleanup_operations,
@@ -444,3 +448,65 @@ async def test_status_query_error_leaves_build_in_progress(db, mocker):
     mocker.patch("idegym.watcher.cleanup.get_build_status", side_effect=ConnectionError("unavailable"))
     await check_orphaned_builds(db)
     assert (await _reload(db, JobStatusRecord, job_id)).status == Status.IN_PROGRESS
+
+
+async def _run_one_tick(mocker, db_url: str, during_tick) -> bool:
+    """Run one pass of ``cleanup_inactive_pods`` with ``during_tick`` as its work.
+
+    Returns whether the cleanup lock was free once the pass had ended.
+    """
+
+    async def work(db, *args, **kwargs):
+        await during_tick(db)
+        raise asyncio.CancelledError  # not an Exception, so it ends the loop after the finally block
+
+    engine = create_async_engine(db_url)
+    try:
+        mocker.patch("idegym.watcher.cleanup.database.SessionFactory", SimpleNamespace(kw={"bind": engine}))
+        mocker.patch("idegym.watcher.cleanup.perform_cleanup_operations", side_effect=work)
+        config = WatcherConfig(cleanup_interval=Duration(seconds=0))
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup_inactive_pods(config)
+        # Probe from another engine while the watcher's pool is still alive: a lock left on its pooled
+        # connection must show up as held, and the pool could hand that same connection back to a probe.
+        probe_engine = create_async_engine(db_url)
+        try:
+            async with probe_engine.connect() as probe:
+                free = (
+                    await probe.execute(text("SELECT pg_try_advisory_lock(:id)"), {"id": CLEANUP_ADVISORY_LOCK_ID})
+                ).scalar()
+                await probe.execute(text("SELECT pg_advisory_unlock_all()"))
+        finally:
+            await probe_engine.dispose()
+        return free
+    finally:
+        await engine.dispose()
+
+
+async def test_cleanup_lock_survives_commits_and_is_released_after_the_pass(db_url: str, mocker):
+    held_after_commit = []
+
+    async def during_tick(db: AsyncSession):
+        await db.commit()
+        await db.commit()
+        engine = create_async_engine(db_url)
+        try:
+            async with engine.connect() as probe:
+                free = (
+                    await probe.execute(text("SELECT pg_try_advisory_lock(:id)"), {"id": CLEANUP_ADVISORY_LOCK_ID})
+                ).scalar()
+                await probe.execute(text("SELECT pg_advisory_unlock_all()"))
+            held_after_commit.append(not free)
+        finally:
+            await engine.dispose()
+
+    assert await _run_one_tick(mocker, db_url, during_tick)
+    assert held_after_commit == [True]
+
+
+async def test_cleanup_lock_is_released_after_a_failed_statement(db_url: str, mocker):
+    async def during_tick(db: AsyncSession):
+        with pytest.raises(Exception):
+            await db.execute(text("SELECT 1/0"))
+
+    assert await _run_one_tick(mocker, db_url, during_tick)
