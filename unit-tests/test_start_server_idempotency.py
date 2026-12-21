@@ -83,7 +83,7 @@ def operations(mocker) -> _Operations:
 @pytest.fixture
 def spawned(mocker):
     mocker.patch.object(server_router, "_task_start_server", mocker.MagicMock())
-    return mocker.patch("asyncio.create_task")
+    return mocker.patch.object(server_router, "submit_operation")
 
 
 async def _start(request: StartServerRequest):

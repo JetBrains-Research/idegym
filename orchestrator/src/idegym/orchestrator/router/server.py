@@ -1,7 +1,6 @@
-import asyncio
 from asyncio import CancelledError
 from os import environ as env
-from typing import Any
+from typing import Any, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, status
@@ -31,6 +30,7 @@ from idegym.backend.utils.kubernetes_client import (
     restart_pods,
     wait_for_pods_ready,
 )
+from idegym.orchestrator.database.claims import LeaseLostError
 from idegym.orchestrator.database.helpers import (
     check_resources_and_save_server_in_db,
     create_async_operation,
@@ -47,7 +47,8 @@ from idegym.orchestrator.database.helpers import (
     validate_client,
     validate_server,
 )
-from idegym.orchestrator.database.models import current_time_millis
+from idegym.orchestrator.database.models import AsyncOperation, IdeGYMServer, current_time_millis
+from idegym.orchestrator.operation_queue import resumes, retry_later, submit_operation
 from idegym.orchestrator.router.forwarding import build_server_host
 from idegym.orchestrator.util.decorators import handle_async_task_exceptions, handle_server_exceptions
 from idegym.orchestrator.util.errors import format_error
@@ -115,9 +116,13 @@ async def start_server_with_config(
     config: Config,
 ) -> StartServerResponse:
     logger.info(f"Received start request for {request.image_tag} for client ID {request.client_id}")
+    deadline_ms = request.server_start_wait_timeout_in_seconds * 1000
     if request.idempotency_key is None:
         async_operation_id = await create_async_operation(
-            async_operation_type=AsyncOperationType.START_SERVER, client_id=request.client_id, request=request
+            async_operation_type=AsyncOperationType.START_SERVER,
+            client_id=request.client_id,
+            request=request,
+            deadline_ms=deadline_ms,
         )
     else:
         async_operation_id, created = await create_async_operation_once(
@@ -125,6 +130,7 @@ async def start_server_with_config(
             client_id=request.client_id,
             request=request,
             idempotency_key=request.idempotency_key,
+            deadline_ms=deadline_ms,
         )
         if not created:
             logger.info(
@@ -136,12 +142,14 @@ async def start_server_with_config(
                 client_id=request.client_id,
                 operation_id=async_operation_id,
             )
-    asyncio.create_task(
+    submit_operation(
+        async_operation_id,
+        AsyncOperationType.START_SERVER,
         _task_start_server(
             config=config,
             request=request,
             async_operation_id=async_operation_id,
-        )
+        ),
     )
     return StartServerResponse(
         namespace=request.namespace,
@@ -166,13 +174,15 @@ async def stop_server_request(request: StopServerRequest) -> ServerActionRespons
         server_id=request.server_id,
         request=request,
     )
-    asyncio.create_task(
+    submit_operation(
+        async_operation_id,
+        AsyncOperationType.STOP_SERVER,
         _task_stop_server(
             server_id=server.id,
             server_generated_name=server.generated_name,
             namespace=server.namespace,
             async_operation_id=async_operation_id,
-        )
+        ),
     )
     return ServerActionResponse(
         server_name=server.generated_name,
@@ -324,8 +334,11 @@ async def restart_server_with_config(
         client_id=request.client_id,
         server_id=request.server_id,
         request=request,
+        deadline_ms=request.server_start_wait_timeout_in_seconds * 1000,
     )
-    asyncio.create_task(
+    submit_operation(
+        async_operation_id,
+        AsyncOperationType.RESTART_SERVER,
         _task_restart_server(
             server_id=server.id,
             server_generated_name=server.generated_name,
@@ -333,7 +346,7 @@ async def restart_server_with_config(
             server_start_wait_timeout_in_seconds=request.server_start_wait_timeout_in_seconds,
             async_operation_id=async_operation_id,
             scheduling=config.orchestrator.scheduling,
-        )
+        ),
     )
     return ServerActionResponse(
         server_name=server.generated_name,
@@ -346,7 +359,15 @@ async def _task_start_server(
     config: Config,
     request: StartServerRequest,
     async_operation_id: int,
+    resume_server: Optional[IdeGYMServer] = None,
+    resume_reused: bool = False,
 ):
+    """Start a server for ``request``, or finish the start an earlier attempt linked ``resume_server`` to.
+
+    ``resume_reused`` says whether that server was taken from the reuse pool, so the reuse step is
+    repeated, or reserved and created by the earlier attempt, so the reservation is skipped and the
+    server is deployed again.
+    """
     client_name = None
     server_id = None
     server_generated_name = None
@@ -360,13 +381,18 @@ async def _task_start_server(
         client_name_from_request = None
         used_reset_reuse = False
 
-        if request.reuse_strategy in (ServerReuseStrategy.RESTART, ServerReuseStrategy.RESET):
+        if resume_server is not None and resume_reused:
+            existing_server = resume_server
+        elif resume_server is None and request.reuse_strategy in (
+            ServerReuseStrategy.RESTART,
+            ServerReuseStrategy.RESET,
+        ):
             enable_fifo = config.orchestrator.enable_fifo_server_reuse
             existing_server, client_name_from_request = await find_matching_finished_server_in_db(
                 request=request, enable_fifo_check=enable_fifo
             )
-            if request.reuse_strategy == ServerReuseStrategy.RESET and request.server_kind != ServerKind.OPENENV:
-                used_reset_reuse = existing_server is not None
+        if request.reuse_strategy == ServerReuseStrategy.RESET and request.server_kind != ServerKind.OPENENV:
+            used_reset_reuse = existing_server is not None
 
         # Delay marking IN_PROGRESS until after FIFO check so earlier SCHEDULED operations remain visible.
         await update_operation_status(
@@ -378,6 +404,18 @@ async def _task_start_server(
         client_name = client_name_from_request
 
         if existing_server:
+            # Linked before the restart: the pool already lost the server when it was matched, so an
+            # attempt interrupted after this point must find it again rather than match another one.
+            if resume_server is None:
+                await update_server_owner(
+                    server_id=existing_server.id, client_id=request.client_id, async_operation_id=async_operation_id
+                )
+
+            server_id = existing_server.id
+            server_generated_name = existing_server.generated_name
+            server_server_name = existing_server.server_name
+            server_image_tag = existing_server.image_tag
+
             if request.reuse_strategy == ServerReuseStrategy.RESTART:
                 await restart_pods(
                     name=existing_server.generated_name,
@@ -386,34 +424,32 @@ async def _task_start_server(
                     scheduling=config.orchestrator.scheduling,
                 )
 
-            await update_server_owner(server_id=existing_server.id, client_id=request.client_id)
-
-            server_id = existing_server.id
-            server_generated_name = existing_server.generated_name
-            server_server_name = existing_server.server_name
-            server_image_tag = existing_server.image_tag
-
             # RESTART transitions to ALIVE below; RESET leaves the server in FINISHED for the client to reset.
         else:
-            if client_name is None:
-                client = await validate_client(request.client_id)
-                client_name = client.name
+            if resume_server is not None:
+                # The quota and the row were reserved by the attempt that linked them to this operation.
+                server = resume_server
+            else:
+                if client_name is None:
+                    client = await validate_client(request.client_id)
+                    client_name = client.name
 
-            server = await check_resources_and_save_server_in_db(
-                client_id=request.client_id,
-                client_name=client_name,
-                server_name=request.server_name,
-                namespace=request.namespace,
-                cpu_request=cpu_request,
-                ram_request=ram_request,
-                image_tag=request.image_tag,
-                container_runtime=request.runtime_class_name,
-                server_kind=request.server_kind,
-                service_port=request.service_port,
-                run_as_root=request.run_as_root,
-                snapshot_id=request.snapshot.id if request.snapshot else None,
-                max_restarts=request.max_restarts,
-            )
+                server = await check_resources_and_save_server_in_db(
+                    client_id=request.client_id,
+                    client_name=client_name,
+                    server_name=request.server_name,
+                    namespace=request.namespace,
+                    cpu_request=cpu_request,
+                    ram_request=ram_request,
+                    image_tag=request.image_tag,
+                    container_runtime=request.runtime_class_name,
+                    server_kind=request.server_kind,
+                    service_port=request.service_port,
+                    run_as_root=request.run_as_root,
+                    snapshot_id=request.snapshot.id if request.snapshot else None,
+                    max_restarts=request.max_restarts,
+                    async_operation_id=async_operation_id,
+                )
 
             server_id = server.id
             server_generated_name = server.generated_name
@@ -557,11 +593,21 @@ async def _task_start_server(
             async_operation_id=async_operation_id, status_code=he.status_code, body=he.detail
         )
 
+    except LeaseLostError as error:
+        # The Kubernetes objects and the server row now belong to the process that holds the operation.
+        logger.warning(
+            "Stopped a server start another process took over", operation_id=async_operation_id, error=str(error)
+        )
+
     except Exception as e:
+        # Before any cleanup: the retry deploys onto the server row and the objects this attempt made.
+        if await retry_later(e):
+            return
+
         message = f"Error creating IdeGYM server for client ID {request.client_id} with tag {request.image_tag}"
         logger.exception(message)
 
-        deleted = await clean_kubernetes(request, server_generated_name)
+        deleted = await clean_kubernetes(request.namespace, server_generated_name)
 
         await update_operation_with_error(
             async_operation_id=async_operation_id,
@@ -580,11 +626,11 @@ async def _task_start_server(
             )
 
 
-async def clean_kubernetes(request, server_generated_name) -> bool:
+async def clean_kubernetes(namespace: str, server_generated_name: Optional[str]) -> bool:
     try:
-        await clean_up_server(name=server_generated_name, namespace=request.namespace)
+        await clean_up_server(name=server_generated_name, namespace=namespace)
         logger.info(
-            f"Deleted k8s resources for IdeGYM server {server_generated_name} in namespace {request.namespace} after startup failure"
+            f"Deleted k8s resources for IdeGYM server {server_generated_name} in namespace {namespace} after startup failure"
         )
         return True
     except Exception as k8s_e:  # noqa: BLE001  # best-effort k8s cleanup after startup failure
@@ -610,6 +656,8 @@ async def _task_stop_server(
             async_operation_status=AsyncOperationStatus.IN_PROGRESS,
             orchestrator_pod=env.get("__POD_NAME"),
         )
+    except LeaseLostError:
+        raise
     except Exception:
         logger.warning(
             f"Could not mark operation {async_operation_id} IN_PROGRESS; deleting {server_generated_name} anyway",
@@ -673,3 +721,89 @@ async def _task_restart_server(
             message=f"Successfully restarted IdeGYM server {server_generated_name}",
         ),
     )
+
+
+async def _abandon_start_server(operation: AsyncOperation) -> None:
+    """Undo a start that is failed instead of resumed, as the start's own failure handling does."""
+    if operation.server_id is None:
+        return
+    server = await get_owned_server(client_id=operation.client_id, server_id=operation.server_id)
+    if AvailabilityStatus(server.availability).is_terminal:
+        return
+    deleted = await clean_kubernetes(server.namespace, server.generated_name)
+    await update_server_status(
+        server_id=server.id,
+        availability_status=AvailabilityStatus.FAILED_TO_START if deleted else AvailabilityStatus.DELETION_FAILED,
+    )
+
+
+@resumes(AsyncOperationType.START_SERVER, on_abandon=_abandon_start_server)
+async def _resume_start_server(operation: AsyncOperation, config: Config) -> None:
+    request = StartServerRequest.model_validate_json(operation.request)
+    request = request.model_copy(
+        update={"server_start_wait_timeout_in_seconds": _wait_within_deadline(request, operation)}
+    )
+    if operation.server_id is None:
+        # Nothing was reserved, or the reservation rolled back with its link: start from the top.
+        await _task_start_server(config=config, request=request, async_operation_id=operation.id)
+        return
+
+    server = await get_owned_server(client_id=operation.client_id, server_id=operation.server_id)
+    if AvailabilityStatus(server.availability).is_terminal:
+        detail = f"IdeGYM server {server.generated_name} that operation {operation.id} started is {server.availability}"
+        await update_operation_with_error(
+            async_operation_id=operation.id,
+            status_code=status.HTTP_410_GONE,
+            body=f"{detail}: {server.details}" if server.details else detail,
+        )
+        return
+
+    await _task_start_server(
+        config=config,
+        request=request,
+        async_operation_id=operation.id,
+        resume_server=server,
+        # A reused server was in the pool before the operation was scheduled; a reserved one was created after.
+        resume_reused=server.created_at < operation.scheduled_at,
+    )
+
+
+async def _abandon_stop_server(operation: AsyncOperation) -> None:
+    await update_server_status(server_id=operation.server_id, availability_status=AvailabilityStatus.DELETION_FAILED)
+
+
+@resumes(AsyncOperationType.STOP_SERVER, on_abandon=_abandon_stop_server)
+async def _resume_stop_server(operation: AsyncOperation, config: Config) -> None:
+    server = await get_owned_server(client_id=operation.client_id, server_id=operation.server_id)
+    await _task_stop_server(
+        server_id=server.id,
+        server_generated_name=server.generated_name,
+        namespace=server.namespace,
+        async_operation_id=operation.id,
+    )
+
+
+async def _abandon_restart_server(operation: AsyncOperation) -> None:
+    await update_server_status(server_id=operation.server_id, availability_status=AvailabilityStatus.RESTART_FAILED)
+
+
+@resumes(AsyncOperationType.RESTART_SERVER, on_abandon=_abandon_restart_server)
+async def _resume_restart_server(operation: AsyncOperation, config: Config) -> None:
+    request = RestartServerRequest.model_validate_json(operation.request)
+    server = await get_owned_server(client_id=operation.client_id, server_id=operation.server_id)
+    await _task_restart_server(
+        server_id=server.id,
+        server_generated_name=server.generated_name,
+        namespace=server.namespace,
+        server_start_wait_timeout_in_seconds=_wait_within_deadline(request, operation),
+        async_operation_id=operation.id,
+        scheduling=config.orchestrator.scheduling,
+    )
+
+
+def _wait_within_deadline(request: StartServerRequest | RestartServerRequest, operation: AsyncOperation) -> int:
+    """The request's readiness wait, cut to what is left of the operation's deadline."""
+    if operation.deadline_at is None:
+        return request.server_start_wait_timeout_in_seconds
+    remaining = max((operation.deadline_at - current_time_millis()) // 1000, 1)
+    return min(request.server_start_wait_timeout_in_seconds, remaining)

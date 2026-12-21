@@ -21,6 +21,7 @@ from idegym.orchestrator.database.helpers import (
     update_server_status,
     validate_server,
 )
+from idegym.orchestrator.operation_queue import submit_operation
 from idegym.orchestrator.util.decorators import handle_general_exceptions, handle_websocket_exceptions
 from idegym.orchestrator.util.errors import format_error
 from idegym.utils.decorators import executes_operation_in_background
@@ -85,12 +86,14 @@ async def forward_request_to_server(
         server_id=server_id,
         request=forward_payload,
     )
-    asyncio.create_task(
+    submit_operation(
+        async_operation_id,
+        AsyncOperationType.FORWARD_REQUEST,
         _task_forward_request(
             http_client=http_client,
             forward_payload=forward_payload,
             async_operation_id=async_operation_id,
-        )
+        ),
     )
     return ForwardRequestResponse(async_operation_id=async_operation_id)
 

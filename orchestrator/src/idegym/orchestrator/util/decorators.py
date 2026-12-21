@@ -7,11 +7,13 @@ from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect, stat
 from fastapi.responses import HTMLResponse
 from idegym.api.orchestrator.clients import AvailabilityStatus
 from idegym.api.orchestrator.operations import AsyncOperationStatus
+from idegym.orchestrator.database.claims import LeaseLostError
 from idegym.orchestrator.database.helpers import (
     update_client_status,
     update_operation_with_error,
     update_server_status,
 )
+from idegym.orchestrator.operation_queue import retry_later
 from idegym.orchestrator.templating import templates
 from idegym.orchestrator.util.errors import format_error
 from idegym.utils.logging import get_logger
@@ -129,7 +131,8 @@ def handle_async_task_exceptions(operation_description: str, error_availability_
 
     On CancelledError or HTTPException the operation is marked accordingly and the exception is re-raised.
     On unexpected exceptions the operation is marked FAILED and, if error_availability_status is set,
-    the associated server or client is also updated to that status.
+    the associated server or client is also updated to that status, unless the operation is handed back
+    to be retried. A task that lost its lease stops without writing anything.
     """
 
     def decorator(func):
@@ -157,7 +160,15 @@ def handle_async_task_exceptions(operation_description: str, error_availability_
                 )
                 raise
 
+            except LeaseLostError as error:
+                logger.warning(
+                    "Stopped an operation another process took over", operation_id=async_operation_id, error=str(error)
+                )
+
             except Exception as e:
+                if await retry_later(e):
+                    return
+
                 message = f"Error {operation_description} for async operation ID {async_operation_id}"
                 relevant_kwargs = _extract_relevant_kwargs(kwargs)
                 kwargs_info = _format_kwargs_for_logging(relevant_kwargs)
