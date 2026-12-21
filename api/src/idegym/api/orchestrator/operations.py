@@ -40,6 +40,10 @@ class AsyncOperationStatusResponse(BaseModel):
     scheduled_at: int = Field(description="Epoch milliseconds")
     started_at: Optional[int] = Field(default=None, description="Epoch milliseconds")
     finished_at: Optional[int] = Field(default=None, description="Epoch milliseconds")
+    payloads_expired_at: Optional[int] = Field(
+        default=None,
+        description="Epoch milliseconds when retention cleared request and result; null while they are kept",
+    )
 
 
 class ForwardRequestPayload(BaseModel):

@@ -116,8 +116,12 @@ class MigrationManager:
         The lock only serialises IdeGYM processes against each other; it does not stop a
         running orchestrator or watcher from writing, so a downgrade still needs those
         stopped first.
+
+        The connection runs in autocommit: the lock is session-level, and an open transaction
+        here would hold back every ``CREATE INDEX CONCURRENTLY`` a migration runs, forever.
         """
-        async with self.engine.begin() as conn:
+        async with self.engine.connect() as conn:
+            conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
             result = await conn.execute(text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": MIGRATION_LOCK_ID})
             lock_acquired = bool(result.scalar())
             try:

@@ -506,9 +506,36 @@ class WatcherConfig(ConfigModel):
     finished_timeout: Duration = Field(
         description="How long to keep finished servers before deleting them", default=Duration(minutes=5)
     )
-    request_max_age: Duration = Field(description="Maximum age of request records to retain", default=Duration(days=14))
+    request_max_age: Duration = Field(
+        description="How long a finished operation's record is kept after it finishes", default=Duration(days=14)
+    )
     request_stale: Duration = Field(
         description="Age after which IN_PROGRESS requests are marked as finished", default=Duration(hours=24)
+    )
+    operation_retention_enabled: bool = Field(
+        description="Run the operation-history retention loop (payload expiry and record deletion)", default=True
+    )
+    operation_payload_expiration_enabled: bool = Field(
+        description="Clear request and result bodies of finished operations after operation_payload_max_age",
+        default=False,
+    )
+    operation_payload_max_age: Duration = Field(
+        description="Age after which a finished operation's request and result bodies are cleared, when payload "
+        "expiration is enabled",
+        default=Duration(days=1),
+    )
+    operation_retention_batch_size: int = Field(
+        description="Most rows one retention transaction changes", ge=1, default=500
+    )
+    operation_retention_statement_timeout: Duration = Field(
+        description="Statement timeout for each retention transaction",
+        gt=Duration(0),
+        default=Duration(seconds=5),
+    )
+    operation_retention_pause: Duration = Field(
+        description="Pause between full batches while a backlog drains",
+        ge=Duration(0),
+        default=Duration(milliseconds=100),
     )
 
 

@@ -28,7 +28,7 @@ from idegym.utils.serializer import serialize_as_json_string
 from opentelemetry.instrumentation.asyncpg import AsyncPGInstrumentor
 from opentelemetry.instrumentation.psycopg2 import Psycopg2Instrumentor
 from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
-from sqlalchemy import Text, delete, func, literal, select, text, update
+from sqlalchemy import Text, func, literal, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.ext.asyncio import async_sessionmaker as AsyncSessionMaker
@@ -41,6 +41,9 @@ SessionFactory: Optional[AsyncSessionMaker[AsyncSession]] = None
 # exclusive while rules are created, edited, or deleted, or their counters rebuilt. The other
 # advisory locks in use are MIGRATION_LOCK_ID (42239) and the watcher's cleanup lock (16082).
 RULE_SET_LOCK_ID = 51307
+# Must exceed the combined 30min statement_timeout of migration 006's two CONCURRENTLY index builds,
+# or the timeout releases the migration lock while an uncancellable build keeps running.
+MIGRATION_TIMEOUT_SECONDS = 65 * 60.0
 
 # A server's CPU, RAM, and pod slot are counted against its limit rule from the moment it is saved
 # until it enters one of these states. FINISHED keeps its share, since a finished server stays
@@ -98,7 +101,7 @@ async def init_db(
 ):
     db_engine = connect_db_engine(db_url, config)
 
-    migration_manager = MigrationManager(engine=db_engine, db_url=db_url)
+    migration_manager = MigrationManager(engine=db_engine, db_url=db_url, timeout=MIGRATION_TIMEOUT_SECONDS)
     # A missing declared revision, or one that does not match this image, would leave a later
     # rollback without the right target, so refuse to start rather than migrate.
     migration_manager.verify_declared_revision(declared_schema_revision)
@@ -1118,21 +1121,6 @@ async def release_advisory_lock(db: AsyncSession, lock_id: int) -> bool:
     except Exception as e:  # noqa: BLE001  # advisory-lock release is best-effort
         logger.error(f"Failed to release advisory lock {lock_id}: {e}")
         return False
-
-
-async def delete_old_async_operations(db: AsyncSession, current_time: int, max_age: Duration) -> int:
-    """Delete completed async operations older than max_age. Returns number of deleted rows."""
-    try:
-        max_age_ms = int(max_age.total_seconds() * 1000)
-        result = await db.execute(delete(AsyncOperation).where(AsyncOperation.started_at < (current_time - max_age_ms)))
-        deleted_count = result.rowcount or 0
-        await db.commit()
-        logger.info(f"Deleted {deleted_count} async operations older than {max_age}")
-        return deleted_count
-    except Exception:
-        logger.exception("Error deleting old async operations")
-        await db.rollback()
-        return 0
 
 
 async def save_snapshot(

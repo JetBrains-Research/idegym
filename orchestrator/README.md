@@ -45,6 +45,8 @@ Poll `GET /api/operations/status/{operation_id}` to track progress. The `status`
 
 When `SUCCEEDED`, the `result` field contains the JSON-serialized final response (e.g. `StartServerResponse`).
 
+The watcher's operation retention bounds how long this is available. If payload expiry is enabled, a finished operation loses its `request` and `result` after `operation_payload_max_age` (1 day by default) and reports `payloads_expired_at`; the SDK then raises `IdeGYMNotFoundError` (410). The record itself is deleted after `request_max_age` (14 days), and the endpoint returns `404`. See the [watcher docs](../website/docs/architecture/watcher.md#operation-retention).
+
 ---
 
 ## API Reference
@@ -712,6 +714,7 @@ logs and traces in Grafana Explore; see
 | `scheduled_at` | bigint | Milliseconds since epoch |
 | `started_at` | bigint | Milliseconds since epoch |
 | `finished_at` | bigint | Milliseconds since epoch |
+| `payloads_expired_at` | bigint (nullable) | Milliseconds since epoch at which retention cleared `request` and `result`; `NULL` while they are kept |
 
 ### JobStatusRecord
 

@@ -72,6 +72,84 @@ A hold also protects a `FINISHED` server, since its owner may be about to reuse 
 when the server is handed to another client for reuse, so a new owner never inherits a hold it
 did not ask for.
 
+## Operation retention
+
+Every async operation leaves a row in `async_operations`, holding the serialized request and
+result. Retention bounds that table with two windows, both measured from the operation's
+`finished_at`:
+
+- **Payload window** (`operation_payload_max_age`, default 1 day): the row keeps its status and
+  timestamps, but `request` and `result` are cleared and `payloads_expired_at` records when.
+- **Record window** (`request_max_age`, default 14 days): the row is deleted.
+
+The windows are separate because the payloads are the bulk of the storage while the status is
+what pollers and dashboards still look at. Operations that are still `SCHEDULED` or
+`IN_PROGRESS` are never touched.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `IDEGYM_WATCHER_OPERATION_RETENTION_ENABLED` | `true` | Master switch. `false` turns off both deletion and payload expiry |
+| `IDEGYM_WATCHER_REQUEST_MAX_AGE` | 14 days | How long a finished operation's record is kept after `finished_at` |
+| `IDEGYM_WATCHER_OPERATION_PAYLOAD_EXPIRATION_ENABLED` | `false` | Clear `request` and `result` of finished operations. Off by default |
+| `IDEGYM_WATCHER_OPERATION_PAYLOAD_MAX_AGE` | 1 day | How long a finished operation keeps its `request` and `result` |
+| `IDEGYM_WATCHER_OPERATION_RETENTION_BATCH_SIZE` | 500 | Most rows one transaction deletes or clears |
+| `IDEGYM_WATCHER_OPERATION_RETENTION_STATEMENT_TIMEOUT` | 5 s | Statement timeout for each batch |
+| `IDEGYM_WATCHER_OPERATION_RETENTION_PAUSE` | 100 ms | Sleep between batches while a backlog remains |
+
+To stop retention entirely, set `IDEGYM_WATCHER_OPERATION_RETENTION_ENABLED=false`. To keep
+deleting old records but never clear payloads, leave payload expiry at its default (`false`).
+
+### Replay and reward recomputation
+
+After the payload window a finished operation keeps its status and timestamps but not its
+request or result, so it can neither be replayed nor have its reward recomputed from the stored
+response. `GET /api/operations/status/{id}` then reports `payloads_expired_at` (epoch
+milliseconds; `null` while the payloads are kept), and the Python client raises
+`IdeGYMNotFoundError` with status `410` when it waits on such an operation. After the record
+window the row is gone and the status endpoint returns `404`. A caller that needs the request or
+the result must persist it client-side within the payload window.
+
+### Concurrency
+
+Retention runs in its own loop, outside the cleanup advisory lock. Each pass works in batches of
+at most `operation_retention_batch_size` rows per transaction, with the configured statement
+timeout and a 500 ms lock timeout, and skips rows another cleaner holds (`FOR UPDATE SKIP
+LOCKED`). Several watcher replicas can therefore run it at once. After a full batch the loop
+sleeps `operation_retention_pause`; after a partial one it waits `cleanup_interval`. A failed
+batch is logged and counted, and never stops the loop.
+
+### Metrics
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `idegym_watcher_operation_retention_rows_count_total` | `action` (`metadata`, `payload`) | Rows deleted or cleared |
+| `idegym_watcher_operation_retention_failures_count_total` | `action` | Failed batches |
+| `idegym_watcher_operation_retention_oldest_age_seconds` | `kind` (`metadata`, `payload`) | Age of the oldest finished operation still awaiting deletion or payload expiry |
+
+The chart ships no alert rules; these are examples to adapt:
+
+```yaml
+- alert: OperationRetentionFailing
+  expr: increase(idegym_watcher_operation_retention_failures_count_total[30m]) > 0
+- alert: OperationRetentionBacklog
+  # request_max_age is 14 days by default; allow a day of margin
+  expr: idegym_watcher_operation_retention_oldest_age_seconds{kind="metadata"} > 15 * 24 * 3600
+```
+
+### Upgrading and rolling back
+
+Schema revision `006` adds the nullable `payloads_expired_at` column and builds two partial
+indexes `CONCURRENTLY` when the orchestrator starts. On a very large table you can apply
+`006_up.sql` beforehand with `psql -v ON_ERROR_STOP=1` (without `--single-transaction`, which
+`CREATE INDEX CONCURRENTLY` rejects). An invalid index left by an interrupted build stops
+startup with a message naming it; drop it and start again. Enable payload expiry only once every
+orchestrator replica runs the new image.
+
+To roll back, disable payload expiry first. The downgrade to `005` drops `payloads_expired_at`
+and both indexes. Payloads already cleared stay `NULL`, so an older reader sees them as a
+missing result. Deleted records cannot be restored. See [Database
+Rollback](/reference/database_rollback).
+
 ## Restart budget
 
 The crash policy is **per-server**: `StartServerRequest.max_restarts` (default `0` = fail
