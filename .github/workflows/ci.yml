@@ -150,6 +150,12 @@ jobs:
 
       - name: Run e2e ${{ matrix.name }} tests
         run: |
-          sudo -E kubectl port-forward -n ingress-nginx svc/ingress-nginx-controller 80:80 > /dev/null 2>&1 &
+          # Binding port 80 needs root. Pass kubectl and the kubeconfig explicitly: Ubuntu 26.04's
+          # sudo-rs ignores -E, so root would get HOME=/root, find no kubeconfig, and exit silently.
+          sudo "$(command -v kubectl)" --kubeconfig "$HOME/.kube/config" \
+            port-forward -n ingress-nginx svc/ingress-nginx-controller 80:80 > /tmp/port-forward.log 2>&1 &
           sleep 5
+          if ! kill -0 $! 2>/dev/null; then
+            echo "::error::ingress port-forward exited"; cat /tmp/port-forward.log; exit 1
+          fi
           uv run pytest -m "${{ matrix.markexpr }}" -vv
