@@ -4,12 +4,12 @@ dependencies:
   version: 12.11.2
 - name: postgresql
   repository: oci://registry-1.docker.io/bitnamicharts
-  version: 18.12.4
+  version: 18.12.34
 - name: prometheus
   repository: oci://ghcr.io/prometheus-community/charts
   version: 29.35.0
 - name: tempo
   repository: oci://ghcr.io/grafana-community/helm-charts
   version: 2.4.0
-digest: sha256:aafe0ef7302d8bc7d4d5f152e4c7e68e09506d0b89683c5686ddb640db05bddc
-generated: "2026-10-01T12:20:47.524816684Z"
+digest: sha256:acc832d88ae19985ad1f91ad706ced4e30ff0325b949aa09b0ef8df74ff13771
+generated: "2027-01-01T08:25:03.649649904Z"
